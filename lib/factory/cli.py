@@ -4,6 +4,7 @@ import json
 import sys
 from pathlib import Path
 
+from . import benchmark as B
 from . import detect as D
 from . import engine as E
 from . import evaluate as V
@@ -52,6 +53,10 @@ def main(argv=None):
     c = sub.add_parser("contract", help="print the current contract revision for an effort")
     c.add_argument("effort")
     ev = sub.add_parser("eval", help="record and triage observations about factory runs").add_subparsers(dest="eval")
+    compare = ev.add_parser("compare", help="compare paired redacted native staging artifacts (read-only JSON)")
+    compare.add_argument("manifest", type=Path, help="experiment manifest (JSON)")
+    compare.add_argument("matched", type=Path, help="ordinary attempts (JSONL)")
+    compare.add_argument("--controlled", type=Path, help="controlled mechanism attempts (JSONL)")
     report = ev.add_parser("report", help="save a replayable observation")
     for field in ("summary", "observed", "expected", "check"):
         report.add_argument(f"--{field}", required=True)
@@ -83,8 +88,12 @@ def main(argv=None):
             print(json.dumps(out))
         return 0
 
-    root = find_root(a.root)
     try:
+        if a.cmd == "eval" and a.eval == "compare":
+            output, status = B.compare(a.manifest, a.matched, a.controlled)
+            print(output)
+            return status
+        root = find_root(a.root)
         if a.cmd == "detect":
             print(json.dumps(D.detect(root), indent=2))
         elif a.cmd == "verify":

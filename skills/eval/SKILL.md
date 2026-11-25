@@ -1,7 +1,7 @@
 ---
 name: eval
 description: Use when a factory user or agent notices a concrete factory bug, efficiency opportunity or missing feature. Replay the issue, open an improvement ticket when supported, or audit scoped test and code quality.
-argument-hint: "[run <id> | report <observation> | ticket <id> | configure <checkout> | tests <path> | structure <path>]"
+argument-hint: "[run <id> | compare <manifest> <matched> | report <observation> | ticket <id> | configure <checkout> | tests <path> | structure <path>]"
 ---
 
 # Factory evaluation
@@ -12,6 +12,8 @@ how to replay the difference. For a speed claim, measure the same workload and m
 record repeats, elapsed time, token use and correctness. Do not include real customer data.
 
 - With no argument, run `factory eval` and `factory status`. Show observations and recent run outcomes.
+- Use `factory eval compare <manifest.json> <matched.jsonl> [--controlled <controlled.jsonl>]`
+  for a read-only comparison of paired native staging runs. [Artifact format](benchmark.md)
 - When you notice a concrete factory issue during ordinary work, replay it using the smallest safe
   example. Save it with `factory eval report --summary ... --observed ... --expected ... --check ...`.
   Include `--baseline <result>` if the result is verified and the project has a feedback checkout.

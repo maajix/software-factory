@@ -69,6 +69,8 @@ slash commands.
 Use `/factory:feature revise <effort> <change>` when requirements change. The Factory tracks the
 shared contract revision and holds affected tickets until their plans match it. Use
 `/factory:learn` to see recurring signals and `/factory:eval` to capture a reproducible improvement.
+Use `factory eval compare` to compare paired native staging runs from existing local evidence.
+[Benchmark input and output](skills/eval/benchmark.md)
 
 ## CLI and other runners
 
@@ -88,6 +90,10 @@ integrations. Runners dispatch the actions from `factory next` and feed complete
 Project gates and Git conventions live in `.factory/profile.json`. If UI builders need the
 `emil-design-eng` skill without a native skill tool, set `review.ui_skill_file` to its local
 `SKILL.md`. Use `UI-Proof: screenshots` on a ticket when acceptance requires visual evidence.
+
+Set `simple_builder_haiku_first` to `true` in the profile to use Haiku for the first builder on
+a fresh `simple` ticket when the runner supports Claude model aliases. Later attempts use Sonnet.
+An explicit `models.builder` override takes precedence.
 
 ## Development
 

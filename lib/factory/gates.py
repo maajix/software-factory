@@ -20,26 +20,59 @@ SUMMARY_LINES = [
 
 
 UNITTEST_RAN = re.compile(r"^Ran (\d+) tests? in ")
-UNITTEST_FAILED = re.compile(r"^FAILED \((.*)\)")
+UNITTEST_RESULT = re.compile(r"(OK|FAILED|NO TESTS RAN)(?: \(([^)]*)\))?")
+UNITTEST_DOTS = re.compile(r"^[.sx]+(?=\Z|\nSlowest test durations\n)", re.MULTILINE)
+UNITTEST_VERBOSE = re.compile(
+    r"^\w+ \([\w.<>]+\)(?:\n[^\n]+)? \.\.\. (ok|expected failure|skipped .+)$", re.MULTILINE,
+)
+
+
+def _unittest_passes(lines, skipped, expected_failures):
+    progress = "\n".join(lines)
+    dots = UNITTEST_DOTS.search(progress)
+    if dots:
+        passes, skips, expected = (dots[0].count(mark) for mark in ".sx")
+    else:
+        results = UNITTEST_VERBOSE.findall(progress)
+        passes = results.count("ok")
+        skips = sum(result.startswith("skipped ") for result in results)
+        expected = results.count("expected failure")
+    return passes if (skips, expected) == (skipped, expected_failures) else 0
 
 
 def parse_summary(output):
     """{'passed','failed','errors'} summed over all runner summary lines, or None if none found."""
     counts, found = {"passed": 0, "failed": 0, "errors": 0}, False
     lines = ANSI.sub("", output).splitlines()
-    for i, line in enumerate(lines):          # python unittest: "Ran N tests" then "OK" or "FAILED (failures=1)"
-        m = UNITTEST_RAN.match(line)
-        if m:
-            ran, found = int(m.group(1)), True
-            bad = {"failures": 0, "errors": 0}
-            for later in lines[i + 1:i + 4]:
-                f = UNITTEST_FAILED.match(later)
-                if f:
-                    for k, v in re.findall(r"(failures|errors)=(\d+)", f.group(1)):
-                        bad[k] = int(v)
-            counts["failed"] += bad["failures"]
-            counts["errors"] += bad["errors"]
-            counts["passed"] += ran - bad["failures"] - bad["errors"]
+    unittest_start = 0
+    for i, line in enumerate(lines):
+        ran = UNITTEST_RAN.match(line)
+        if not ran:
+            continue
+        for later in lines[i + 1:i + 4]:
+            if UNITTEST_RAN.match(later):
+                break
+            result = UNITTEST_RESULT.fullmatch(later.rstrip())
+            if not result:
+                continue
+            stats = {key.strip(): int(value) for key, value in re.findall(r"([a-z ]+)=(\d+)", result[2] or "")}
+            failed = stats.get("failures", 0) + stats.get("unexpected successes", 0)
+            errors = stats.get("errors", 0)
+            skipped = stats.get("skipped", 0)
+            expected_failures = stats.get("expected failures", 0)
+            total = int(ran[1])
+            passed = max(0, total - failed - errors - skipped - expected_failures)
+            # A fixture skip appears in the outcome counts without increasing testsRun.
+            if result[1] == "OK" and skipped and i > unittest_start and lines[i - 1] == "-" * 70:
+                observed = _unittest_passes(lines[unittest_start:i - 1], skipped, expected_failures)
+                if observed <= total - expected_failures:
+                    passed = max(passed, observed)
+            counts["failed"] += failed
+            counts["errors"] += errors
+            counts["passed"] += passed
+            found = True
+            break
+        unittest_start = i + 1
     for line in lines:
         for rx in SUMMARY_LINES:
             m = rx.match(line)
@@ -68,7 +101,7 @@ def missing_requirements(requires):
 
 
 def run_gate(root, gate, log_path, timeout=None):
-    """Run one gate command without a pipe; the verdict uses the exit code and the parsed summary."""
+    """Run one gate command without a pipe and evaluate its configured requirements."""
     missing = missing_requirements(gate.get("requires"))
     base = {"id": gate["id"], "cmd": gate["cmd"], "repo": gate["repo"]}
     if missing:
@@ -86,6 +119,15 @@ def run_gate(root, gate, log_path, timeout=None):
     ok = code == 0
     if gate.get("expect_tests") and ok:
         ok = bool(counts) and counts["passed"] > 0 and counts["failed"] == 0 and counts["errors"] == 0
+    if ok and gate.get("expect_proof") is True:
+        lines = [line for line in r.stdout.split("\n") if line.startswith("Proof:")]
+        line = lines[0] if len(lines) == 1 else ""
+        marker, _, observation = line.partition(" ")
+        if marker == "Proof:" and observation.strip() and observation.isprintable() and len(observation.encode()) <= 240:
+            base["proof"] = observation
+        else:
+            ok = False
+            base["reason"] = "Expected one stdout line starting with 'Proof: ' and a nonblank printable payload up to 240 UTF-8 bytes."
     tail = "\n".join(ANSI.sub("", out).rstrip().splitlines()[-40:])
     return {**base, "status": "pass" if ok else "fail", "ok": ok, "exit": code, "counts": counts,
             "seconds": round(time.time() - start, 1), "log": str(log_path), "tail": tail}

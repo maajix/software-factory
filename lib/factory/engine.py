@@ -289,8 +289,15 @@ def spawn(root, prof, run, roles_and_stems, context, extra="", *, instructions=N
     its own number; only a result proven for that number counts. A phase of read-only agents is fingerprinted."""
     agents = []
     tier = DIFFICULTY_MODELS.get(run.get("difficulty"))
-    models = {**MODELS, **({"builder": tier, "reviewer": tier} if tier else {}), **(prof.get("models") or {})}
+    overrides = prof.get("models") or {}
+    models = {**MODELS, **({"builder": tier, "reviewer": tier} if tier else {}), **overrides}
     for role, stem in roles_and_stems:
+        model = models[role]
+        if (prof.get("simple_builder_haiku_first") is True and (role, stem) == ("builder", "build-1")
+                and run["type"] == "ticket" and run.get("difficulty") == "simple"
+                and "builder" not in overrides and not run.get("reopened_from")
+                and stem not in run.get("spawn_ids", {})):
+            model = "haiku"
         n = run["spawn_seq"] = run.get("spawn_seq", 0) + 1
         run.setdefault("spawn_ids", {})[stem] = n
         prompt_file = runs_dir(root) / run["id"] / "prompts" / f"{stem}.md"
@@ -303,7 +310,7 @@ def spawn(root, prof, run, roles_and_stems, context, extra="", *, instructions=N
             run.setdefault("ui_prompt_proof", {})[stem] = {"spawn": n, "digest": _file_sha(prompt_file)}
         run["pending"][f"factory:{role}"] = stem
         agent = {
-            "subagent_type": f"factory:{role}", "model": models[role],
+            "subagent_type": f"factory:{role}", "model": model,
             "description": f"{role} {run.get('ticket_ref', run['id'])} ({stem} #{n})",
             "prompt": f"FACTORY RUN {run['id']} RESULT {stem} SPAWN {n}\nRead the prompt at {str(prompt_file)!r} and follow it exactly. "
                       f"Your final message must start with the VERDICT line defined there."}
@@ -1002,6 +1009,8 @@ def gate_digest(g, tails=False):
     for r in g.get("results", []):
         if r["status"] == "fail":
             out.append(f"- gate `{r['id']}` failed (`{r['cmd']}` in `{r['repo']}`, exit {r.get('exit')}, counts {r.get('counts')})")
+            if r.get("reason"):
+                out[-1] += " " + r["reason"]
             if tails:
                 out.append("```\n" + r.get("tail", "") + "\n```")
     return "\n".join(out) or "- no detail"

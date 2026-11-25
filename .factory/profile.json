@@ -6,6 +6,15 @@
     "cmd": "python3 -m unittest discover -s tests",
     "expect_tests": true,
     "timeout": 120
+  }, {
+    "id": "delivery-retry",
+    "repo": ".",
+    "cmd": "FACTORY_DELIVERY_RETRY_PROOF=1 PYTHONPATH=tests python3 -m unittest test_factory.FactoryFlow.test_delivery_retries_ticket_update_after_the_archive_is_published",
+    "tier": "slow",
+    "paths": ["lib/factory/*.py", "bin/factory", "roles/*.md", "tests/test_factory.py", ".factory/profile.json"],
+    "expect_tests": true,
+    "expect_proof": true,
+    "timeout": 120
   }],
   "tracker": {"type": "markdown", "root": "docs/work", "layout": "flat", "require_plan_review": true},
   "conventions": {

@@ -3,6 +3,7 @@ import ast
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1041,15 +1042,48 @@ class FactoryFlow(FlowBase):
         self.assertFalse(live.exists())
 
     def test_delivery_retries_ticket_update_after_the_archive_is_published(self):
+        self.set_profile(gates=[{"id": "svc:proof", "repo": "svc", "expect_proof": True,
+                                 "cmd": "grep -qx thing thing.txt && printf '%s\\n' 'Proof: thing.txt contains thing'"}])
         self.to_review()
         rid = self.active()["id"]
         self.agent_returns("reviewer", PASS)
         with unittest.mock.patch.object(T, "comment", side_effect=OSError("write denied")):
-            self.assertEqual(self.next()["action"], "STOP")
+            interrupted = self.next()
+        self.assertEqual(interrupted["action"], "STOP")
+        self.assertIn("write denied", interrupted["reason"])
         self.assertFalse((E.runs_dir(self.root) / rid).exists())
-        self.assertTrue((E.run_dir(self.root, rid) / "pr.md").exists())
-        self.assertEqual(self.next()["action"], "IDLE")
-        self.assertIn("PR text:", self.ticket(1))
+        archive = self.root / "docs/issues/eff/runs" / rid
+        pr = archive / "pr.md"
+        self.assertTrue(pr.is_file())
+        self.assertNotIn("PR text:", self.ticket(1))
+
+        def archive_files():
+            return {path.relative_to(archive): path.read_bytes() for path in archive.rglob("*") if path.is_file()}
+
+        before_retry = archive_files()
+        cli = [sys.executable, str(E.FACTORY_BIN), "--root", str(self.root)]
+        for _ in range(2):
+            self.assertEqual(json.loads(subprocess.check_output([*cli, "next"]))["action"], "IDLE")
+        self.assertEqual(list(archive.parent.iterdir()), [archive])
+        self.assertEqual(archive_files(), before_retry)
+        ticket = self.ticket(1)
+        self.assertIn("Status: ready-for-review", ticket)
+        self.assertEqual(ticket.count("PR text:"), 1)
+        self.assertIn(f"PR text: `{pr.relative_to(self.root)}`", ticket)
+
+        report = read_json(archive / "gate-1.json")
+        result = report["results"][0]
+        self.assertEqual(result["proof"], "thing.txt contains thing")
+        self.assertNotIn("tail", result)
+        self.assertNotIn("log", result)
+        self.assertEqual(list(archive.rglob("*.log")), [])
+        evidence = json.loads(subprocess.check_output([*cli, "feature-evidence", "eff"]))["tickets"][0]
+        self.assertEqual(evidence["gate"], "passed at delivery")
+        tested_head = E.git(self.root / "svc", "rev-parse", "HEAD")
+        self.assertEqual(report["checkout"]["svc"]["head"], tested_head)
+        self.assertEqual(evidence["reviewed_heads"]["svc"], tested_head)
+        if os.environ.get("FACTORY_DELIVERY_RETRY_PROOF") == "1":
+            print("Proof: Retry published one ticket pointer to a single unchanged archive with the tested proof")
 
     def test_status_and_reopen_find_older_runtime_runs(self):
         self.test_ticket_goes_from_queue_to_delivered_branch()
@@ -1462,6 +1496,33 @@ class FactoryFlow(FlowBase):
         build, review = self.models_of_round(BRIEF, models={"reviewer": "haiku"})
         self.assertEqual((build, review["factory:reviewer"]), ("opus", "haiku"))
 
+    def test_haiku_first_builder_uses_sonnet_for_gate_retry_and_review(self):
+        self.set_profile(simple_builder_haiku_first=True)
+        self.next()
+        self.agent_returns("researcher", BRIEF + "\nDIFFICULTY: simple\n")
+        self.assertEqual(self.next()["agents"][0]["model"], "haiku")
+        self.commit("svc", "a.txt", "incomplete change\n")
+        self.agent_returns("builder", DONE)
+        self.next()
+        self.run_gate()
+
+        retry = self.next()["agents"][0]
+        self.assertEqual((retry["subagent_type"], retry["model"]), ("factory:builder", "sonnet"))
+        self.commit("svc", "thing.txt", "thing\n")
+        self.agent_returns("builder", DONE)
+        self.next()
+        self.run_gate()
+        reviewer = self.next()["agents"][0]
+        self.assertEqual((reviewer["subagent_type"], reviewer["model"]), ("factory:reviewer", "sonnet"))
+        self.agent_returns("reviewer", PASS)
+        self.next()
+        self.assertIn("Status: ready-for-review", self.ticket(1))
+
+    def test_haiku_first_builder_respects_an_explicit_builder_model(self):
+        build, review = self.models_of_round(BRIEF + "\nDIFFICULTY: simple\n",
+                                             simple_builder_haiku_first=True, models={"builder": "opus"})
+        self.assertEqual((build, review["factory:reviewer"]), ("opus", "sonnet"))
+
     def test_security_spawn_leaves_the_model_to_its_agent_file(self):
         _, review = self.models_of_round(BRIEF, review={"security_paths": ["svc/*"]})
         self.assertIn("factory:security", review)
@@ -1589,6 +1650,73 @@ class Pure(unittest.TestCase):
         self.assertEqual(G.parse_summary("Ran 10 tests in 0.3s\n\nFAILED (failures=1, errors=2)"),
                          {"passed": 7, "failed": 1, "errors": 2})
         self.assertEqual(G.parse_summary("Ran 4 tests in 0.1s\n\nOK"), {"passed": 4, "failed": 0, "errors": 0})
+        self.assertEqual(G.parse_summary("Ran 0 tests in 0.0s\n\nNO TESTS RAN"),
+                         {"passed": 0, "failed": 0, "errors": 0})
+        self.assertEqual(G.parse_summary("Ran 6 tests in 0.1s\n\nFAILED (failures=1, errors=1, skipped=1, "
+                                         "expected failures=1, unexpected successes=1)"),
+                         {"passed": 1, "failed": 2, "errors": 1})
+
+    def test_unittest_gate_requires_a_pass(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "sample.py").write_text("""import unittest
+
+class Outcomes(unittest.TestCase):
+    def test_pass(self):
+        "Passing test with a description."
+        pass
+
+    @unittest.skip("optional")
+    def test_skip(self):
+        self.fail()
+
+    @unittest.expectedFailure
+    def test_expected_failure(self):
+        self.fail()
+
+class SkippedFixture(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        raise unittest.SkipTest("optional fixture")
+
+    def test_not_run(self):
+        self.fail()
+""")
+            command = f"{shlex.quote(sys.executable)} -m unittest"
+            skip = "sample.Outcomes.test_skip"
+            mixed_fixture = "sample.Outcomes.test_pass sample.SkippedFixture"
+            for cmd, passed in (
+                (f"{command} {skip}", 0),
+                (f"{command} -v {skip}", 0),
+                (f"{command} -q {skip}", 0),
+                (f"{command} sample.SkippedFixture", 0),
+                (f"{command} sample.Outcomes.test_expected_failure", 0),
+                (f"{command} sample.Outcomes.test_pass {skip}", 1),
+                (f"{command} {mixed_fixture}", 1),
+                (f"{command} -v {mixed_fixture}", 1),
+                (f"{command} -q {mixed_fixture}", 0),
+                (f"{command} -v sample.Outcomes.test_pass {skip} && {command} -q {skip}", 1),
+            ):
+                with self.subTest(cmd=cmd):
+                    gate = {"id": "unit", "repo": ".", "expect_tests": True, "cmd": cmd}
+                    result = G.run_gate(root, gate, root / "unit.log")
+                    self.assertEqual(result["exit"], 0, result["tail"])
+                    self.assertEqual(result["status"], "pass" if passed else "fail", result["tail"])
+                    self.assertEqual(result["counts"], {"passed": passed, "failed": 0, "errors": 0})
+
+            result = G.run_gate(root, {"id": "shell", "repo": ".", "cmd": "true"}, root / "shell.log")
+            self.assertEqual(result["status"], "pass")
+            self.assertIsNone(result["counts"])
+
+    def test_required_proof_fails_without_one_observation(self):
+        with tempfile.TemporaryDirectory() as d:
+            for output in ("other output", "Proof: first\nProof: second"):
+                with self.subTest(output=output):
+                    gate = {"id": "proof", "repo": ".", "expect_proof": True, "cmd": f"printf '%s\\n' {shlex.quote(output)}"}
+                    result = G.run_gate(d, gate, Path(d) / "gate.log")
+                    self.assertEqual((result["exit"], result["status"], result["ok"]), (0, "fail", False))
+                    self.assertNotIn("proof", result)
+                    self.assertIn("Proof: ", result["reason"])
 
     def test_tenant_data_allows_documentation_ranges(self):
         diff = "+++ b/x.ts\n+const a = '192.0.2.4'; const b = 'ops@example.com'\n+const c = '93.184.216.34'\n"
