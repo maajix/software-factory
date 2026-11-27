@@ -1475,8 +1475,10 @@ def advance_learn(root, prof, run):
                 run["stage"] = stem
                 return await_learning_agent(root, prof, run, role, stem, lambda _role, _stem: prompt, instructions)
             report = section(answer, "Results")
-            fence = re.fullmatch(r"```json\n(.*)\n```", report, re.S)
-            scores = json.loads(fence[1] if fence else report)
+            fences = re.findall(r"^```json[ \t]*\n(.*?)\n```[ \t]*$", report, re.M | re.S)
+            if len(re.findall(r"^```json", report, re.M)) > 1 or len(fences) > 1:
+                raise FactoryError(f"{stem} returned more than one JSON block.")
+            scores = json.loads(fences[0] if fences else report)
             if (verdict(answer) != "REPLAYED" or not isinstance(scores, dict) or scores.keys() != expected.keys() or
                     any(value not in outcomes for value in scores.values())):
                 raise FactoryError(f"{stem} did not return a verdict for every replay case.")

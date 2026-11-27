@@ -2430,6 +2430,25 @@ class LearnRun(FlowBase):
         self.assertNotIn("replay-candidate", run["spawn_ids"])
         self.assertIn("Baseline already passes", run["finish_reason"])
 
+    def test_replay_reads_one_json_block_beside_explanations(self):
+        block = "```json\n" + json.dumps({"bad": "CHANGES", "good": "PASS"}, indent=2) + "\n```"
+        for results, reason in [(block + "\n\n- **bad (CHANGES):** the test patches a helper.", "Baseline already passes"),
+                                (block + "\n\n" + block, "more than one JSON block"),
+                                (block + "\n\n```json\n{", "more than one JSON block"),
+                                ("bad is CHANGES and good is PASS.", "Expecting value")]:
+            with self.subTest(reason=reason):
+                self.add_replay()
+                self.propose()
+                self.advance_learning()
+                self.agent_returns("reviewer", "VERDICT: REPLAYED\n\n## Results\n" + results)
+                self.assertEqual(self.advance_learning()["action"], "IDLE")
+                run = E.all_runs(self.root)[-1]
+                self.assertEqual(run["outcome"], "rejected")
+                self.assertIn(reason, run["finish_reason"])
+                self.assertNotIn("replay-candidate", run["spawn_ids"])
+                self.tearDown()
+                self.setUp()
+
     def test_researcher_replay_outcomes(self):
         for baseline, candidate, outcome in [
             (("NEEDS-INFO", "NEEDS-INFO"), ("READY", "NEEDS-INFO"), "changed"),
