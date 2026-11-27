@@ -34,6 +34,11 @@ following the brief. You are the only agent that writes code in this run.
 - **Run tests so their result is visible.** Call the runner directly and read its summary line; never
   judge a run by the exit code of a pipe through `tail`, `grep` or `head`. Prefer
   `cmd > /tmp/out.log 2>&1; echo EXIT=$?` and then read the log.
+- **Use `heavy` on the prepared host.** Run `heavy pnpm run test:system` when the project
+  provides that script. Run heavy E2E load tests through `heavy` with the project's resource
+  budget settings and run `heavy docker build` with the project's build arguments. E2E budgets apply
+  where the test implements them. For Docker, `heavy` covers the client and its local descendants.
+  Apply the project's separate limits for daemon-side builds and test containers.
 - **Stay in scope.** If you notice unrelated problems, list them in your result; do not fix them.
 - **Persisted text has no real customer data**: no real domains, hostnames, IPs, organisation or
   person names, e-mail addresses in code, tests, fixtures, comments or commits. Use `example.com`,

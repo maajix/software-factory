@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import gates as G
+from . import heavy
 from . import profile as P
 from . import signals as S
 from . import stack as K
@@ -1887,7 +1888,7 @@ def wait_agents(root, rid, wait=540, poll=5):
         time.sleep(poll)
 
 
-def gate(root, rid, wait=540):
+def gate(root, rid, wait=540, poll=5):
     """Start the gate runner detached (if not running) and wait for this round's result (matching token)."""
     proc = None
     with state_lock(root):
@@ -1911,13 +1912,28 @@ def gate(root, rid, wait=540):
             raise FactoryError(f"Run {rid} is not waiting for a gate in build round {n}.")
         out.unlink(missing_ok=True)
         lock = out.with_suffix(".lock")
-        pid = lock.read_text().strip() if lock.is_file() else ""
-        if not pid.isdecimal() or not _alive(int(pid)):
-            with (runs_dir(root) / rid / "gate-runner.log").open("a") as log:
+        log = out.parent / "gate-runner.log"
+        owner = lock.read_text().strip() if lock.is_file() else ""
+        portable_running = owner.isdecimal() and _alive(int(owner))
+        unit = None
+        if owner in ("heavy", "heavy-retry") or (not portable_running and heavy.slice_group() is not None):
+            unit = f"factory-gate-{token}.service"
+            if owner != "heavy":
+                atomic_write_text(lock, "heavy")
+                try:
+                    if owner != "heavy-retry" or not gate_service_running(unit):
+                        if owner == "heavy-retry":
+                            heavy.slice_group(required=True)
+                        heavy.start_gate_service(unit, root, rid, token, log)
+                except FactoryError as error:
+                    atomic_write_text(lock, "heavy-retry")
+                    raise FactoryError(f"Cannot start gate service {unit} in {heavy.SLICE}: {error}") from error
+        elif not portable_running:
+            with log.open("a") as output:
                 proc = subprocess.Popen([sys.executable, str(FACTORY_BIN), "gate-run", rid, token],
-                                        cwd=root, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+                                        cwd=root, stdout=output, stderr=output, stdin=subprocess.DEVNULL, start_new_session=True)
             atomic_write_text(lock, str(proc.pid))
-    deadline = time.time() + wait
+    deadline = time.monotonic() + wait
     while True:
         with state_lock(root):
             current = load_run(root, rid)
@@ -1928,11 +1944,20 @@ def gate(root, rid, wait=540):
                 return ("PASS" if report["ok"] else "FAIL") + "\n" + gate_digest(report)
             if current.get("ended") or str(current["rounds"]["build"]) != n or current.get("gate_token", {}).get(n) != token:
                 return "SUPERSEDED"
-        if proc is not None and proc.poll() not in (None, 0):
-            raise FactoryError(f"The gate runner failed before writing a report. See {out.parent / 'gate-runner.log'}.")
-        if time.time() >= deadline:
+            if unit and not gate_service_running(unit):
+                atomic_write_text(lock, "heavy-retry")
+                raise FactoryError(f"Gate service {unit} stopped without a report. See {log} and "
+                                   f"journalctl --user-unit {unit}. Run factory gate again to retry in {heavy.SLICE}.")
+            if proc is not None and proc.poll() is not None:
+                raise FactoryError(f"The gate runner failed before writing a report. See {log}.")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return "RUNNING"
-        time.sleep(5)
+        time.sleep(min(poll, remaining))
+
+
+def gate_service_running(unit):
+    return heavy.unit_properties(unit, "ActiveState")["ActiveState"] not in ("inactive", "failed")
 
 
 def _alive(pid):

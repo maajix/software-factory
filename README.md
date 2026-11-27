@@ -120,6 +120,26 @@ Set `simple_builder_haiku_first` to `true` in the profile to use Haiku for the f
 a fresh `simple` ticket when the runner supports Claude model aliases. Later attempts use Sonnet.
 An explicit `models.builder` override takes precedence.
 
+### Memory limits on a prepared Linux host
+
+When the user systemd manager has a `heavy.slice` with `MemoryMax` of at most 10 GiB,
+`factory gate` starts its detached runner as a transient user service in that slice.
+`factory verify` runs in the same slice, including setup. The slice budget is shared by all
+its descendants. The host's `MemoryHigh` and `MemorySwapMax` settings also apply. On other
+hosts the commands use their portable execution path. Set `FACTORY_HEAVY=1` to require the
+slice. If the slice is configured or required and systemd cannot start the work there, the
+command reports an error.
+
+`factory gate` can print `RUNNING` after its nine-minute poll window. Call it again to read
+the same round's report. If the transient service stops before writing a report, the poll
+exits with an error and points to the runner log and unit journal. After diagnosing the
+failure, call `factory gate` again to retry in the slice.
+[Systemd transient units](https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html)
+
+Docker clients started in the slice share its budget. Builds and containers started by a
+separate Docker daemon need their own limits. The 10 GiB ceiling applies to the user slice.
+[Docker build and test container limits](docs/docker-memory.md)
+
 ## Development
 
 Run the unit suite from the Factory checkout.

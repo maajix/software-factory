@@ -8,6 +8,7 @@ from . import benchmark as B
 from . import detect as D
 from . import engine as E
 from . import evaluate as V
+from . import heavy
 from . import hooks as H
 from . import plans as A
 from . import profile as P
@@ -43,6 +44,7 @@ def main(argv=None):
     gr = sub.add_parser("gate-run", help=argparse.SUPPRESS)
     gr.add_argument("run")
     gr.add_argument("token", nargs="?", default="")
+    gr.add_argument("--service-environment", action="store_true", help=argparse.SUPPRESS)
     r = sub.add_parser("record", help="store an agent result from stdin (fallback when the hook missed it)")
     r.add_argument("run")
     r.add_argument("stem")
@@ -98,6 +100,10 @@ def main(argv=None):
             output, status = B.compare(a.manifest, a.matched, a.controlled)
             print(output)
             return status
+        if a.cmd == "verify":
+            heavy.enter_verify(sys.argv[1:] if argv is None else argv)
+        elif a.cmd == "gate-run" and a.service_environment:
+            heavy.exec_gate_with_environment(a.root, a.run, a.token)
         root = find_root(a.root)
         if a.cmd == "detect":
             print(json.dumps(D.detect(root), indent=2))
