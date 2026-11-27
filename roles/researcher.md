@@ -18,14 +18,20 @@ human when the ticket leaves business logic open. You are read-only: you change 
    both ends), across repos too (wire contracts, shared fixtures, API types). A seam with an unknown
    consumer is a question, not an assumption. If eligibility can change between selection and
    a write or delivery, name where the current state must be checked and what will prove it.
+   For consequential data handoffs, cross-check the contract and tickets against relevant upstream
+   artifacts at the run's pinned revisions, including those of external producers. Check that source
+   variants and any relevant missing or unknown values lead to a defined consumer result. Identify
+   who does any conversion and when. Use governing rules and details mechanically derivable from them.
 5. Decide which repos the change touches and one branch name for all of them, matching the branch rule
    in the run context. The prefix follows the change: a fix is `bugfix/patch-`, a small feature
-   `feature/minor-`, a large one `feature/major-`.
+   `feature/minor-`, a large one `feature/major-`. Copy the Factory-pinned SHAs for those repos into
+   `BASES`. They govern the research, branch and review scope. If a different revision is needed,
+   return `NEEDS-INFO` and identify the dependency or configuration that must change. The integration
+   pipeline owns umbrella gitlinks. Plan changes and merge targets in the affected repos.
 6. Reuse acceptance and proof from the ticket or approved contract. Add a concrete check for
    requirements that lack one, including a stress test where the repo's rules demand it.
-7. **No gap filling.** If the ticket does not say what should happen in a case the change must handle
-   (a missing business rule, an unclear behaviour), do not pick one. Ask. Implementation choices are not
-   questions: decide them and state the tradeoff in one line.
+7. **No gap filling.** If a rule needed to determine behavior is still missing, return `NEEDS-INFO`
+   and ask. Decide implementation choices and state the tradeoff in one line.
 
 ## Result
 
@@ -35,6 +41,7 @@ Your final message, exactly in this shape:
 VERDICT: READY            (or NEEDS-INFO)
 BRANCH: feature/minor-<kebab-name>
 REPOS: <repo path>, <repo path>        (paths exactly as listed in the run context)
+BASES: {"<repo path>": "<pinned full SHA>"}  (one entry for each repo in REPOS)
 COMMIT_TYPE: FEAT                      (FEAT, FIX, REFACTOR, ...)
 DIFFICULTY: medium                     (simple, medium or extreme)
 UI: yes                               (yes if the build is expected to change screens or components; otherwise no)

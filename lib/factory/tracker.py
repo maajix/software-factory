@@ -38,6 +38,7 @@ class Ticket:
     revision: str = ""
     approval: str | None = None
     plan_sha: str = ""
+    ui_proof: str | None = None
 
     @property
     def ref(self):
@@ -93,7 +94,7 @@ def load(root, cfg):
                 type=first_word(header(text, "Type")), status=first_word(header(text, "Status")),
                 contract=header(text, "Contract"),
                 priority=first_word(header(text, "Priority")) or "normal", revision=hashlib.sha256(contents).hexdigest(),
-                approval=header(text, "Plan-Approval"), plan_sha=plan_sha(text),
+                approval=header(text, "Plan-Approval"), plan_sha=plan_sha(text), ui_proof=header(text, "UI-Proof"),
                 blocked_by=re.findall(r"\b\d+[a-z]?\b", blocked)))
     return tickets
 

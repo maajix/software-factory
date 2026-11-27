@@ -35,6 +35,11 @@ def main(argv=None):
     rl = sub.add_parser("release", help="human only: drop a started agent that will never deliver; it is started once more")
     rl.add_argument("run")
     rl.add_argument("stem")
+    for command in ("pause", "resume"):
+        sub.add_parser(command, help=f"{command} an active build while preserving its checkout and evidence").add_argument("run")
+    cm = sub.add_parser("confirm-merge", help="verify a delivery on the repo target refs and mark its ticket done")
+    cm.add_argument("ticket")
+    cm.add_argument("--confirmation", help="document the evidence for a merge that rewrote commit IDs")
     gr = sub.add_parser("gate-run", help=argparse.SUPPRESS)
     gr.add_argument("run")
     gr.add_argument("token", nargs="?", default="")
@@ -110,6 +115,11 @@ def main(argv=None):
         elif a.cmd == "release":
             E.release(root, a.run, a.stem)
             print(f"released {a.stem}")
+        elif a.cmd in ("pause", "resume"):
+            E.set_pause(root, a.run, a.cmd == "pause")
+            print(f"{a.cmd} recorded for {a.run}")
+        elif a.cmd == "confirm-merge":
+            print(json.dumps(E.confirm_merge(root, a.ticket, a.confirmation), indent=2))
         elif a.cmd == "gate-run":
             E.gate_run(root, a.run, a.token)
         elif a.cmd == "record":
@@ -122,14 +132,16 @@ def main(argv=None):
             pending = {k for k, _ in S.pending_signals(root)}
             for key, items in sorted(S.collect(root).items()):
                 print(f"{'PENDING ' if key in pending else '        '}{key:40} {len(items)} runs")
+            if pending and not E.factory_commit():
+                print("Learning requires a committed Factory source checkout. This runtime still collects signals.")
         elif a.cmd == "learn":
             with E.state_lock(root):
                 if E.state(root).get("active") or E.pending_claims(root):
                     raise FactoryError("a run is active; finish it with /factory:run first")
+                if not E.factory_commit():
+                    raise FactoryError("learning requires a committed Factory source checkout")
                 if E.dirty_paths(E.PLUGIN_ROOT):
                     raise FactoryError("the factory checkout has uncommitted changes; commit or stash them first")
-                if not E.git(E.PLUGIN_ROOT, "rev-parse", "HEAD", check=False):
-                    raise FactoryError("the factory repo needs a committed baseline before learning")
                 print(json.dumps(E.start_learn(root, P.load(root), "user:note", {"runs": [], "digest": a.note}), indent=2))
         elif a.cmd == "queue":
             prof = P.load(root)

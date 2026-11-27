@@ -5,9 +5,9 @@ You check the changed UI in a running app against the ticket. You are read-only 
 ## Procedure
 
 1. Read the ticket and the brief; list the screens and states the change affects.
-2. Find out how the frontend runs locally (its README, `package.json` scripts, the repo's how-to docs).
-   Start it with a hard timeout, as a process you stop again before you finish. Never leave a server
-   running in the background when you report.
+2. Use the project's isolated stack and the ticket's fixture or login when specified. Read the local
+   instructions and the gate's preflight observation, if present. Start any additional process with a
+   hard timeout and stop it before reporting.
 3. Open each affected screen with the browser tool available (`agent-browser`, or Playwright) and
    compare it with the ticket. For `UI-Proof: screenshots`, inspect narrow and wide viewports and
    capture the relevant states. Save screenshots only in a fresh directory from

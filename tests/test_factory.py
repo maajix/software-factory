@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ import threading
 import time
 import unittest
 import unittest.mock
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -69,6 +71,23 @@ PASS = "VERDICT: PASS\n\n## Findings\n- [nit] naming: fine"
 DONE = "VERDICT: DONE\n\n## Change\nAdded thing.txt."
 
 
+def png(width):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, 1, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes(1 + width * 3))) + chunk(b"IEND", b""))
+
+
+def pinned_brief(text, run):
+    if E.verdict(text) != "READY" or T.header(text, "BASES") is not None:
+        return text
+    repos = E.line_field(text, "REPOS").split(",")
+    pins = run.get("research_bases") or run.get("base", {})
+    bases = {name.strip(): pins[name.strip()] for name in repos if name.strip() in pins}
+    return text.replace("VERDICT: READY\n", "VERDICT: READY\nBASES: " + json.dumps(bases) + "\n", 1)
+
+
 class FlowBase(unittest.TestCase):
     """A parent repo with tickets, a service repo and a profile; helpers that simulate agents and gates."""
 
@@ -121,10 +140,27 @@ class FlowBase(unittest.TestCase):
         return ev
 
     def agent_returns(self, role, message, **kw):
+        if role == "researcher":
+            message = pinned_brief(message, E.load_run(self.root, kw["rid"]) if "rid" in kw else self.active())
         self.assertIsNone(H.subagent_stop(self.stop_event(role, message, **kw)))
 
     def next(self):
         return E.next_action(self.root)
+
+    def cli(self, *args, code=0, input=None, binary=None, env=None):
+        passed = subprocess.run([sys.executable, str(binary or E.FACTORY_BIN), "--root", str(self.root), *args],
+                                input=input, capture_output=True, text=True, env=env, cwd=self.root)
+        self.assertEqual(passed.returncode, code, passed.stderr or passed.stdout)
+        return passed.stderr if code else passed.stdout
+
+    def cli_next(self, *args, binary=None):
+        return json.loads(self.cli("next", *args, binary=binary))
+
+    def cli_record(self, action, text, index=0, binary=None):
+        _, _, rid, _, stem, _, spawn = action["agents"][index]["prompt"].splitlines()[0].split()
+        if stem == "research":
+            text = pinned_brief(text, self.active())
+        self.cli("record", rid, stem, spawn, input=text, binary=binary)
 
     def active(self):
         return E.load_run(self.root, E.state(self.root)["active"])
@@ -170,6 +206,290 @@ class FlowBase(unittest.TestCase):
 
 
 class FactoryFlow(FlowBase):
+    def test_cli_two_repo_delivery_requires_target_merge_before_dependent_single_run(self):
+        worker = self.root / "worker"
+        init_repo(worker)
+        self.commit("worker", "seed.txt", "seed\n")
+        self.commit(".", ".gitignore", "svc/\nworker/\n.factory/\n", "CHORE: ignore nested worktrees")
+        base = {name: E.git(self.root / name, "rev-parse", "HEAD") for name in ("svc", "worker")}
+        for name, sha in base.items():
+            sh(self.root, "git", "update-index", "--add", "--cacheinfo", f"160000,{sha},{name}")
+        sh(self.root, "git", "commit", "-qm", "CHORE: track component gitlinks")
+        umbrella = E.git(self.root, "rev-parse", "HEAD")
+        self.set_profile(repos=[{"path": name, "base": "main"} for name in (".", "svc", "worker")])
+        issues = self.root / "docs/issues/eff/issues"
+        (issues / "02-other.md").write_text(TICKET.format(n=2, blocked="01"))
+        (issues / "03-independent.md").write_text(TICKET.format(n=3, blocked="-"))
+
+        research = self.cli_next("--ticket", "eff/01")
+        self.cli_record(research, BRIEF.replace("REPOS: svc", "REPOS: svc, worker\nBASES: " + json.dumps(base)))
+        builder = self.cli_next()
+        self.assertEqual(self.active()["base"], base)
+        self.assertIn(base["worker"], self.prompt_of(builder))
+        for name in base:
+            self.commit(name, "thing.txt", "thing\n")
+        self.cli_record(builder, DONE)
+        self.assertEqual(self.cli_next()["action"], "RUN")
+        self.assertTrue(self.cli("gate", research["run"]).startswith("PASS"))
+        self.cli_record(self.cli_next(), PASS)
+        self.assertEqual(self.cli_next()["action"], "IDLE")
+        self.assertEqual(len(E.all_runs(self.root)), 1)
+        self.assertEqual(self.cli_next("--ticket", "eff/02")["action"], "STOP")
+        self.assertIn("is not visible on main", self.cli("confirm-merge", "eff/01", code=2))
+        delivery = E.load_run(self.root, research["run"])
+        self.assertEqual(read_json(E.run_dir(self.root, research["run"]) / "gate-1.json")["base"], base)
+        self.assertEqual(E.git(self.root, "rev-parse", "HEAD"), umbrella)
+
+        # Even an updated umbrella pointer proves nothing about the component target ref.
+        sh(self.root, "git", "update-index", "--cacheinfo", f"160000,{delivery['reviewed_heads']['svc']},svc")
+        sh(self.root, "git", "commit", "-qm", "CHORE: simulate integration-owned pointer update")
+        umbrella = E.git(self.root, "rev-parse", "HEAD")
+        self.assertIn("is not visible on main", self.cli("confirm-merge", "eff/01", code=2))
+        for name in base:
+            sh(self.root / name, "git", "switch", "-q", "main")
+        sh(self.root / "svc", "git", "merge", "--ff-only", delivery["branch"])
+        sh(worker, "git", "merge", "--squash", delivery["branch"])
+        sh(worker, "git", "commit", "-qm", "FEAT: squash worker delivery")
+        self.assertIn("repo worker", self.cli("confirm-merge", "eff/01", code=2))
+        confirmation = "Worker main contains the reviewed change in the local squash commit."
+        receipt = json.loads(self.cli("confirm-merge", "eff/01", "--confirmation", confirmation))
+        self.assertEqual({item["repo"]: item["proof"] for item in receipt["repos"]}, {"svc": "ancestry", "worker": "operator"})
+        self.assertIn("Status: done", self.ticket(1))
+        self.assertIn(confirmation, self.ticket(1))
+        self.assertEqual(E.git(self.root, "rev-parse", "HEAD"), umbrella)
+        dependent = self.cli_next("--ticket", "eff/02")
+        self.assertEqual(dependent["action"], "SPAWN")
+        self.assertEqual(self.active()["research_bases"]["svc"], delivery["reviewed_heads"]["svc"])
+        self.assertEqual(self.active()["research_bases"]["worker"], E.git(worker, "rev-parse", "main"))
+
+    def test_cli_refuses_wrong_base_before_builder_and_fast_forward_before_gate(self):
+        repo = self.root / "svc"
+        sh(repo, "git", "switch", "-qc", "integration")
+        self.commit("svc", "unrelated.txt", "unrelated\n")
+        first = self.cli_next("--ticket", "eff/01")
+        run = self.active()
+        wrong = E.git(repo, "rev-parse", "integration")
+        self.cli_record(first, BRIEF.replace("REPOS: svc", f'REPOS: svc\nBASES: {{"svc": "{wrong}"}}'))
+        retry = self.cli_next()
+        self.assertEqual(retry["agents"][0]["subagent_type"], "factory:researcher")
+        self.assertIn("BASES must equal", self.prompt_of(retry))
+        self.assertFalse(E.git_ok(repo, "show-ref", "--verify", "refs/heads/feature/minor-thing"))
+
+        pinned = run["research_bases"]["svc"]
+        self.cli_record(retry, BRIEF.replace("REPOS: svc", f'REPOS: svc\nBASES: {{"svc": "{pinned}"}}'))
+        build = self.cli_next()
+        self.assertEqual(build["agents"][0]["subagent_type"], "factory:builder")
+        sh(repo, "git", "merge", "--ff-only", "integration")
+        self.commit("svc", "thing.txt", "thing\n")
+        self.cli_record(build, DONE)
+        self.assertEqual(self.cli_next()["action"], "IDLE")
+        record = E.load_run(self.root, run["id"])
+        self.assertIn("repo svc", record["finish_reason"])
+        self.assertIn("records a merge", record["finish_reason"])
+        self.assertEqual(record["base"]["svc"], pinned)
+        self.assertFalse(list(E.run_dir(self.root, run["id"]).glob("gate-*.json")))
+
+    def test_cli_legacy_brief_and_same_base_reuse_then_refuse_moved_base(self):
+        research = self.cli_next("--ticket", "eff/01")
+        run = self.active()
+        del run["brief_version"]
+        E.save_run(self.root, run)
+        self.cli("record", run["id"], "research", str(run["spawn_ids"]["research"]), input=BRIEF)
+        self.assertEqual(research["run"], run["id"])
+        self.cli_record(self.cli_next(), "VERDICT: BLOCKED\n\n## Blocked\nWaiting for a fixture.")
+        self.assertEqual(self.cli_next()["action"], "IDLE")
+        T.set_status(self.root, run["ticket"], "open")
+        self.cli_record(self.cli_next("--ticket", "eff/01"), BRIEF)
+        build = self.cli_next()
+        self.assertEqual(build["agents"][0]["subagent_type"], "factory:builder")
+        self.assertEqual(self.active()["base"], {"svc": run["research_bases"]["svc"]})
+        self.cli_record(build, "VERDICT: BLOCKED\n\n## Blocked\nWaiting for a fixture.")
+        self.assertEqual(self.cli_next()["action"], "IDLE")
+
+        repo = self.root / "svc"
+        sh(repo, "git", "switch", "-q", "main")
+        self.commit("svc", "unrelated.txt", "main moved\n")
+        T.set_status(self.root, run["ticket"], "open")
+        self.cli_record(self.cli_next("--ticket", "eff/01"), BRIEF)
+        refused = self.cli_next()
+        self.assertEqual(refused["agents"][0]["subagent_type"], "factory:researcher")
+        self.assertIn("different pinned base", self.prompt_of(refused))
+
+    def test_cli_gate_rejects_staged_umbrella_gitlink_before_executing_checks(self):
+        svc = self.root / "svc"
+        pin = E.git(svc, "rev-parse", "HEAD")
+        sh(self.root, "git", "update-index", "--add", "--cacheinfo", f"160000,{pin},svc")
+        sh(self.root, "git", "commit", "-qm", "CHORE: track component gitlink")
+        run = self.start_service_build()
+        self.agent_returns("builder", DONE)
+        self.assertEqual(self.cli_next()["action"], "RUN")
+        head = E.git(svc, "rev-parse", "HEAD")
+        sh(self.root, "git", "update-index", "--cacheinfo", f"160000,{head},svc")
+        gate = self.cli("gate", run["id"])
+        self.assertTrue(gate.startswith("FAIL"))
+        self.assertIn("repo .: staged gitlink svc", gate)
+        self.assertEqual(read_json(E.latest_gate(self.root, self.active()))["results"], [])
+        self.assertEqual(self.cli_next()["action"], "IDLE")
+        self.assertIn("staged gitlink svc", self.ticket(1))
+
+    def test_cli_pause_wait_resume_fences_released_builder(self):
+        self.set_profile(simple_builder_haiku_first=True)
+        research = self.cli_next()
+        self.cli_record(research, BRIEF.replace("COMMIT_TYPE: FEAT", "COMMIT_TYPE: FEAT\nDIFFICULTY: simple"))
+        builder = self.cli_next()
+        self.assertEqual(builder["agents"][0]["model"], "haiku")
+        run = self.active()
+        rid, stem = run["id"], "build-1"
+        old = str(run["spawn_ids"][stem])
+        delayed_hook = self.stop_event("builder", DONE)
+        self.commit("svc", "thing.txt", "thing\n")
+        head = E.git(self.root / "svc", "rev-parse", "HEAD")
+        self.assertIn("liveness unknown", self.cli("status"))
+        self.assertTrue(json.loads(self.cli("board", "--json"))["Awaiting agent result"])
+        self.cli("pause", rid)
+        self.assertIn("paused", self.cli("status"))
+        self.assertTrue(json.loads(self.cli("board", "--json"))["Paused"])
+        self.assertEqual(self.cli("wait", rid).strip(), "PAUSED")
+        self.assertEqual(self.cli_next()["action"], "STOP")
+        self.cli("resume", rid)
+        self.assertIn("wait", self.cli_next()["cmd"])
+        self.assertEqual(self.active()["spawn_ids"], run["spawn_ids"])
+        self.cli("pause", rid)
+        self.cli("release", rid, stem)
+        self.assertEqual(self.cli_next()["action"], "STOP")
+        self.cli("resume", rid)
+        retry = self.cli_next()
+        self.assertEqual(retry["agents"][0]["model"], "sonnet")
+        self.assertGreater(self.active()["spawn_ids"][stem], int(old))
+        self.assertIn("not an awaited result", self.cli("record", rid, stem, old, input=DONE, code=2))
+        H.subagent_stop(delayed_hook)
+        self.assertIsNone(E.result(self.root, self.active(), stem))
+        self.assertEqual(E.git(self.root / "svc", "rev-parse", "HEAD"), head)
+        self.assertEqual(E.result(self.root, self.active(), "research").splitlines()[0], "VERDICT: READY")
+        self.cli_record(retry, DONE)
+        self.assertEqual(self.cli_next()["action"], "RUN")
+        self.assertIn("not an awaited result", self.cli("record", rid, stem, str(self.active()["spawn_ids"][stem]),
+                                                        input="VERDICT: BLOCKED", code=2))
+
+    def test_cli_gate_refuses_changed_builder_evidence(self):
+        run = self.start_service_build()
+        self.agent_returns("builder", DONE)
+        self.assertEqual(self.cli_next()["action"], "RUN")
+        path = E.result_path(self.root, self.active(), "build-1")
+        path.write_text("VERDICT: DONE\n\n## Change\nUpdated after acceptance.")
+        self.cli("gate-run", run["id"], self.active()["gate_token"]["1"])
+        proof = read_json(E.latest_gate(self.root, self.active()))
+        self.assertFalse(proof["ok"])
+        self.assertEqual(proof["results"], [])
+        self.assertEqual(self.cli_next()["action"], "IDLE")
+        self.assertIn(path.name, self.ticket(1))
+
+    def test_cli_approved_screenshot_contract_blocks_without_images_and_checks_fixture_early(self):
+        local = Path(self.tmp.name)
+        stack, fixture = local / "stack-ready", local / "fixture-ready"
+        probe = (f"test -f {shlex.quote(str(stack))} && test -f {shlex.quote(str(fixture))} && "
+                 "printf '%s\\n' 'Proof: isolated fixture markers present'")
+        self.set_profile(review={"ui_preflight": {"repo": "svc", "cmd": probe}})
+        path = self.root / "docs/issues/eff/issues/01-thing.md"
+        path.write_text(self.ticket(1).replace("Status: open", "Status: needs-plan-review\nPlan-Approval: pending\nUI-Proof: photos"))
+        plannotator = local / "plannotator"
+        plannotator.write_text("#!/bin/sh\nfor output do :; done\nprintf '%s\\n' '{\"decision\":\"approved\"}' > \"$output\"\n")
+        plannotator.chmod(0o755)
+        env = {**os.environ, "PATH": f"{local}{os.pathsep}{os.environ['PATH']}"}
+        self.assertIn("UI-Proof: screenshots", self.cli("plan-review", "eff/01", code=2, env=env))
+        path.write_text(self.ticket(1).replace("UI-Proof: photos", "UI-Proof: screenshots"))
+        self.assertEqual(json.loads(self.cli("plan-review", "eff/01", env=env))["decision"], "approved")
+        approval = T.header(self.ticket(1), "Plan-Approval")
+        path.write_text(self.ticket(1).replace("UI-Proof: screenshots\n", ""))
+        self.assertIn("needs Plannotator plan approval", self.cli_next("--ticket", "eff/01")["reason"])
+        path.write_text(self.ticket(1).replace(f"Plan-Approval: {approval}", f"Plan-Approval: {approval}\nUI-Proof: screenshots"))
+
+        first = self.cli_next("--ticket", "eff/01")
+        self.assertIn("Live UI preflight failed", first["reason"])
+        self.assertEqual(self.active()["pending"], {})
+        stack.touch()
+        self.assertIn("Live UI preflight failed", self.cli_next()["reason"])
+        fixture.touch()
+        research = self.cli_next()
+        self.assertIn("distinct narrow and wide screenshots", self.prompt_of(research))
+        self.cli_record(research, BRIEF + "\nUI: no\n")
+        builder = self.cli_next()
+        self.commit("svc", "thing.txt", "thing\n")
+        self.cli_record(builder, DONE)
+        self.assertEqual(self.cli_next()["action"], "RUN")
+        run = self.active()
+        self.cli("gate-run", run["id"], run["gate_token"]["1"])
+        review = self.cli_next()
+        self.assertEqual([entry["subagent_type"] for entry in review["agents"]], ["factory:reviewer", "factory:ui-tester"])
+        self.cli_record(review, PASS)
+        with tempfile.TemporaryDirectory(prefix="factory-ui-", dir="/tmp") as shots:
+            narrow, wide = Path(shots) / "narrow.png", Path(shots) / "wide.png"
+            narrow.write_text("looks fine at 400px")
+            wide.write_text("looks fine at 1200px")
+            self.cli_record(review, f"VERDICT: PASS\n\n## Browser check\nBrowser: stub\nScreen: page\nObservation: visible\n"
+                                   f"Narrow: visible\nWide: visible\n\n## Screenshots\n- {narrow}: narrow\n- {wide}: wide\n", 1)
+            self.assertEqual(self.cli_next()["action"], "IDLE")
+        self.assertIn("no required screenshots", self.ticket(1))
+        evidence = read_json(E.run_dir(self.root, run["id"]) / "gate-1.json")["ui_preflight"]
+        self.assertEqual(evidence["before-gate-1"]["proof"], "isolated fixture markers present")
+        self.assertFalse((E.run_dir(self.root, run["id"]) / "pr.md").exists())
+
+    def test_cli_ui_diff_disagreement_triggers_preflight_before_gate(self):
+        fixture = Path(self.tmp.name) / "fixture-ready"
+        probe = f"test -f {shlex.quote(str(fixture))} && printf '%s\\n' 'Proof: UI fixture available'"
+        self.set_profile(review={"ui_paths": ["svc/thing.txt"], "ui_preflight": {"repo": "svc", "cmd": probe}})
+        self.cli_record(self.cli_next(), BRIEF + "\nUI: no\n")
+        builder = self.cli_next()
+        self.commit("svc", "thing.txt", "thing\n")
+        self.agent_returns("builder", DONE, skills=(E.UI_SKILL,))
+        self.assertIn("Live UI preflight failed", self.cli_next()["reason"])
+        self.assertFalse(self.active().get("gate_token"))
+        fixture.touch()
+        self.assertEqual(self.cli_next()["action"], "RUN")
+        self.run_gate()
+        self.assertEqual(self.cli_next()["agents"][1]["subagent_type"], "factory:ui-tester")
+
+    def test_cli_unpacked_runtime_records_delivery_identity_and_reports_pending_learning(self):
+        host = Path(self.tmp.name) / "package-host"
+        init_repo(host)
+        sh(host, "git", "commit", "--allow-empty", "-qm", "CHORE: unrelated host commit")
+        pkg = host / "cache/factory"
+        for directory in (".claude-plugin", "agents", "bin", "hooks", "lib", "roles", "skills"):
+            shutil.copytree(E.PLUGIN_ROOT / directory, pkg / directory, ignore=shutil.ignore_patterns("__pycache__"))
+        binary = pkg / "bin/factory"
+        for number in (1, 2):
+            E.save_run(self.root, {"id": f"20260101-fixture-{number}", "type": "ticket", "outcome": "needs-human",
+                                   "stage": "needs-human", "ended": True, "events": [], "rounds": {"build": 0}})
+        signals = self.cli("signals", binary=binary)
+        self.assertIn("PENDING outcome:needs-human", signals)
+        self.assertIn("still collects signals", signals)
+        self.assertIn("committed Factory source checkout", self.cli("learn", "--note", "Fixture", binary=binary, code=2))
+        research = self.cli_next(binary=binary)
+        self.assertIn("learning skipped", research["note"])
+        self.assertEqual(research["agents"][0]["subagent_type"], "factory:researcher")
+        run = self.active()
+        manifest = pkg / ".claude-plugin/plugin.json"
+        original = manifest.read_text()
+        identity = run["factory_identity"]
+        self.assertEqual((identity["origin"], identity["version"], identity["commit"]),
+                         ("package", json.loads(original)["version"], None))
+        self.assertRegex(identity["runtime_sha256"], r"^[a-f0-9]{64}$")
+        self.cli_record(research, BRIEF, binary=binary)
+        manifest.write_text(original + "\n")
+        self.assertIn("recorded identity", self.cli_next(binary=binary)["reason"])
+        manifest.write_text(original)
+        builder = self.cli_next(binary=binary)
+        self.commit("svc", "thing.txt", "thing\n")
+        self.cli_record(builder, DONE, binary=binary)
+        self.assertEqual(self.cli_next(binary=binary)["action"], "RUN")
+        self.cli("gate-run", run["id"], self.active()["gate_token"]["1"], binary=binary)
+        review = self.cli_next(binary=binary)
+        self.cli_record(review, PASS, binary=binary)
+        self.assertEqual(self.cli_next(binary=binary)["action"], "IDLE")
+        delivered = E.load_run(self.root, run["id"])
+        self.assertEqual(delivered["outcome"], "delivered")
+        self.assertEqual(delivered["factory_identity"], identity)
+
     def review_plan(self, root, target, decision="approved", *, edit=None, expected_files=None):
         def review(command, **kwargs):
             self.assertEqual(command[1], "annotate")
@@ -250,7 +570,7 @@ class FactoryFlow(FlowBase):
             waiting = self.next()
             with unittest.mock.patch.object(E, "overdue", return_value=True):
                 capture = self.next()
-            self.assertIn("recorded research", execute(capture, BRIEF))
+            self.assertIn("recorded research", execute(capture, pinned_brief(BRIEF, self.active())))
             self.assertEqual(execute(waiting).strip(), "DONE")
             self.assertEqual(self.next()["action"], "SPAWN")
             self.commit("svc", "thing.txt", "thing\n")
@@ -445,16 +765,84 @@ class FactoryFlow(FlowBase):
         E.release(self.root, self.active()["id"], "review-2")
         self.assertIn(f"`svc`@`{before}`", self.prompt_of(self.next()))
 
-    def test_builder_commit_outside_declared_repos_stops_run(self):
-        self.next()
+    def start_service_build(self):
+        self.assertEqual(self.next()["action"], "SPAWN")
         self.agent_returns("researcher", BRIEF)
-        self.next()
+        self.assertEqual(self.next()["action"], "SPAWN")
         self.commit("svc", "thing.txt", "thing\n")
-        self.commit(".", "unexpected.txt", "outside the brief\n")
+        return self.active()
+
+    def assert_outside_repo_stops_build(self, run, detail):
         self.agent_returns("builder", DONE)
-        self.next()
+        self.assertEqual(self.next()["action"], "IDLE")
+        finished = E.load_run(self.root, run["id"])
+        self.assertEqual(finished["outcome"], "needs-human")
+        self.assertIn("outside the declared repos during the run: repo .:", finished["finish_reason"])
+        self.assertIn(detail, finished["finish_reason"])
+
+    def test_builder_commit_outside_declared_repos_stops_run(self):
+        run = self.start_service_build()
+        self.commit(".", "unexpected.txt", "outside the brief\n")
+        self.assert_outside_repo_stops_build(run, f"head {run['outside_repos']['.']['head']} -> ")
         self.assertIn("Status: needs-human", self.ticket(1))
-        self.assertIn("outside declared repos", self.ticket(1))
+
+    def test_other_tracker_changes_during_build_do_not_stop_it(self):
+        tracker = self.root / "work queue"
+        (self.root / "docs/issues").rename(tracker)
+        other = "work queue/eff/issues/02-other.md"
+        T.set_status(self.root, other, "needs-plan-review")
+        sh(self.root, "git", "add", "-A")
+        sh(self.root, "git", "commit", "-qm", "CHORE: relocate tracker")
+        self.set_profile(tracker={**P.load(self.root)["tracker"], "root": "work queue/"})
+        run = self.start_service_build()
+
+        self.assertEqual(self.review_plan(self.root, "eff/02")["decision"], "approved")
+        write_json(tracker / "eff/runs/other-run/gate-1.json", {"ok": True})
+        self.assertEqual(E.git(self.root, "rev-parse", "HEAD"), run["outside_repos"]["."]["head"])
+        self.agent_returns("builder", DONE)
+        self.assertEqual(self.next()["action"], "RUN", E.load_run(self.root, run["id"]).get("finish_reason"))
+        self.assertEqual(self.active()["stage"], "gate")
+        self.assertEqual(run["outside_repos"]["."]["files"], {})
+
+    def test_build_resumes_with_a_factory_1_1_1_outside_repo_snapshot(self):
+        run = self.start_service_build()
+        legacy = E._repo_state(self.root, (".factory/",))
+        self.assertIn(run["ticket"], legacy["files"])
+        run["outside_repos"]["."] = legacy
+        E.save_run(self.root, run)
+
+        self.agent_returns("builder", DONE)
+        self.assertEqual(self.next()["action"], "RUN", E.load_run(self.root, run["id"]).get("finish_reason"))
+        self.assertEqual(self.active()["stage"], "gate")
+
+    def test_builder_stops_for_a_file_next_to_the_tracker(self):
+        run = self.start_service_build()
+        (self.root / "docs/issues-backup.txt").write_text("outside the tracker\n")
+        self.assert_outside_repo_stops_build(run, "docs/issues-backup.txt")
+
+    def test_builder_stops_for_an_umbrella_branch_switch_at_the_same_head(self):
+        run = self.start_service_build()
+        sh(self.root, "git", "switch", "-qc", "other-umbrella-branch")
+        self.assertEqual(E.git(self.root, "rev-parse", "HEAD"), run["outside_repos"]["."]["head"])
+        self.assert_outside_repo_stops_build(run, "branch main -> other-umbrella-branch")
+
+    def test_builder_stops_for_a_tracker_only_commit(self):
+        run = self.start_service_build()
+        self.commit(".", "docs/issues/eff/issues/02-other.md", self.ticket(2) + "\nPlan updated.\n")
+        self.assert_outside_repo_stops_build(run, f"head {run['outside_repos']['.']['head']} -> ")
+
+    def test_builder_stops_for_an_umbrella_gitlink_commit(self):
+        before = E.git(self.root / "svc", "rev-parse", "HEAD")
+        sh(self.root, "git", "update-index", "--add", "--cacheinfo", f"160000,{before},svc")
+        sh(self.root, "git", "commit", "-qm", "CHORE: track service gitlink")
+        run = self.start_service_build()
+
+        after = E.git(self.root / "svc", "rev-parse", "HEAD")
+        sh(self.root, "git", "update-index", "--cacheinfo", f"160000,{after},svc")
+        sh(self.root, "git", "commit", "-qm", "CHORE: advance service gitlink")
+        self.assertRegex(E.git(self.root, "diff", "--raw", "HEAD^", "HEAD"),
+                         r"^:160000 160000 [0-9a-f]+ [0-9a-f]+ M\tsvc$")
+        self.assert_outside_repo_stops_build(run, "gitlink svc")
 
     def test_passing_gate_that_changes_source_is_rejected(self):
         prof = P.load(self.root)
@@ -470,6 +858,30 @@ class FactoryFlow(FlowBase):
         gate = read_json(E.latest_gate(self.root, self.active()))
         self.assertFalse(gate["ok"])
         self.assertTrue(any("uncommitted changes left: a.txt" in p for p in gate["problems"]))
+
+    def test_convention_gate_scans_added_source_without_the_diff_marker(self):
+        protected_domain = "gate-fixture.protected"
+        plus_domain = "gate-fixture.literal"
+        allowed_domain = "gate-fixture.allowed"
+        allowed = f"+@{allowed_domain}"
+        self.set_profile(tenant_data_allow=[allowed])
+        self.next()
+        self.agent_returns("researcher", BRIEF)
+        self.next()
+        self.commit("svc", "test_case.py", "import pytest\n\n"
+                    "@pytest.mark.unit\n"
+                    "def test_case():\n    pass\n")
+        self.commit("svc", "thing.txt", f"ops.team+tag-1@{protected_domain}\n"
+                    f"++ b/uv.lock\n++@{plus_domain}\n{allowed}\n")
+        self.agent_returns("builder", DONE)
+        self.next()
+        self.run_gate()
+        gate = read_json(E.latest_gate(self.root, self.active()))
+        self.assertFalse(gate["ok"])
+        self.assertEqual(gate["problems"], [
+            f"svc: possible tenant data, thing.txt: e-mail address at {protected_domain}",
+            f"svc: possible tenant data, thing.txt: e-mail address at {plus_domain}",
+        ])
 
     def test_a_commit_after_the_gate_gets_checked_before_review(self):
         self.next()
@@ -538,7 +950,7 @@ class FactoryFlow(FlowBase):
         self.assertFalse((E.runs_dir(self.root) / run["id"]).exists())
         self.assertIn(str((archive / "pr.md").relative_to(self.root)), self.ticket(1))
         self.assertNotIn("log", read_json(archive / "gate-1.json")["results"][0])
-        self.assertEqual(E.result(self.root, run, "research"), BRIEF)
+        self.assertEqual(E.result(self.root, run, "research"), pinned_brief(BRIEF, run))
         self.assertIn("[nit] naming", pr)
 
     def test_red_convention_sends_builder_back_with_feedback(self):
@@ -617,6 +1029,8 @@ class FactoryFlow(FlowBase):
             self.assertEqual(action["action"], "SPAWN", action)
             prompt = action["agents"][0]["prompt"]
             fields = re.match(r"FACTORY RUN (\S+) RESULT (\S+) SPAWN (\d+)", prompt).groups()
+            if fields[1] == "research":
+                text = pinned_brief(text, E.load_run(target, fields[0]))
             subprocess.run([sys.executable, str(E.FACTORY_BIN), "--root", str(target), "record", *fields],
                            input=text, capture_output=True, check=True, text=True)
 
@@ -954,7 +1368,8 @@ class FactoryFlow(FlowBase):
         rid = E.state(self.root)["active"]
         write_json(self.root / ".factory/state.json", {"active": "some-other-run"})
         self.agent_returns("researcher", BRIEF, rid=rid)
-        self.assertEqual(E.result(self.root, E.load_run(self.root, rid), "research"), BRIEF)
+        run = E.load_run(self.root, rid)
+        self.assertEqual(E.result(self.root, run, "research"), pinned_brief(BRIEF, run))
 
     def test_record_refuses_a_stale_spawn(self):
         self.next()
@@ -1009,7 +1424,7 @@ class FactoryFlow(FlowBase):
     def test_reopened_ticket_keeps_its_brief_in_the_pr(self):
         self.test_human_reopen_continues_on_branch_with_feedback()
         run = self.active()
-        self.assertEqual(E.result(self.root, run, "research"), BRIEF)
+        self.assertEqual(E.result(self.root, run, "research"), pinned_brief(BRIEF, run))
         self.commit("svc", "thing.md", "thing\n", "FIX: rename thing")
         self.agent_returns("builder", "VERDICT: DONE\n\n## Change\nRenamed to thing.md.")
         self.next()
@@ -1093,7 +1508,7 @@ class FactoryFlow(FlowBase):
         T.set_status(self.root, run["ticket"], "open")
         T.comment(self.root, run["ticket"], "Retain old feedback.", who="owner")
         self.assertIn("builder", self.next()["agents"][0]["subagent_type"])
-        self.assertEqual(E.result(self.root, self.active(), "research"), BRIEF)
+        self.assertEqual(E.result(self.root, self.active(), "research"), pinned_brief(BRIEF, self.active()))
 
     def test_archive_keeps_available_ui_screenshot_and_proven_result(self):
         self.set_profile(review={"ui_paths": ["svc/thing.txt"]})
@@ -1101,14 +1516,14 @@ class FactoryFlow(FlowBase):
         run = self.active()
         with tempfile.TemporaryDirectory(prefix="factory-ui-", dir="/tmp") as folder:
             shot = Path(folder) / "screen.png"
-            shot.write_bytes(b"test screenshot")
+            shot.write_bytes(png(1200))
             text = f"VERDICT: PASS\n\n## Browser check\nBrowser: example browser\nScreen: desktop page\nObservation: visible\n\n## Screenshots\n- {shot}: desktop\n"
             self.agent_returns("ui-tester", text)
             self.agent_returns("reviewer", PASS)
             self.assertEqual(self.next()["action"], "IDLE")
         self.assertEqual(E.result(self.root, run, "ui-1"), text)
         archive = E.run_dir(self.root, run["id"])
-        self.assertEqual((archive / "screenshots/ui-1/screen.png").read_bytes(), b"test screenshot")
+        self.assertEqual((archive / "screenshots/ui-1/screen.png").read_bytes(), png(1200))
         self.assertIn("(screenshots/ui-1/screen.png)", (archive / "pr.md").read_text())
 
     def test_archive_keeps_failed_gate_excerpt_for_learning(self):
@@ -1166,7 +1581,7 @@ class FactoryFlow(FlowBase):
         sh(self.root, "git", "commit", "-qm", "CHORE: legacy effort fixture")
         self.assertEqual(self.next()["action"], "SPAWN")
         self.agent_returns("researcher", BRIEF)
-        self.assertEqual(E.result(self.root, self.active(), "research"), BRIEF)
+        self.assertEqual(E.result(self.root, self.active(), "research"), pinned_brief(BRIEF, self.active()))
         self.assertEqual(self.next()["action"], "SPAWN")
         self.commit("svc", "thing.txt", "thing\n")
         self.agent_returns("builder", DONE)
@@ -1240,6 +1655,7 @@ class FactoryFlow(FlowBase):
         self.assertEqual(self.next()["action"], "IDLE")
         self.assertIn("Status: needs-human", self.ticket(1))
         self.assertIn("workspace changed", self.ticket(1))
+        self.assertIn("repo .: head", self.ticket(1))
 
     def assert_review_tamper(self, tamper, before_gate=None):
         self.to_review(before_gate=before_gate)
@@ -1269,9 +1685,10 @@ class FactoryFlow(FlowBase):
             g.write_text(g.read_text().replace('"ok": true', '"ok": true ').replace("passed", "PASSED"))
         self.assert_review_tamper(tamper)
 
-    def test_reviewer_edit_to_an_already_dirty_file_is_detected(self):
-        self.assert_review_tamper(lambda: (self.root / "scratch.txt").write_text("after\n"),
-                                  before_gate=lambda: (self.root / "scratch.txt").write_text("before\n"))
+    def test_reviewer_edit_to_existing_runtime_evidence_is_detected(self):
+        evidence = self.root / ".factory/scratch.md"
+        self.assert_review_tamper(lambda: evidence.write_text("after\n"),
+                                  before_gate=lambda: evidence.write_text("before\n"))
 
     def test_reviewer_edit_to_an_untracked_plugin_file_is_detected(self):
         plugin = Path(self.tmp.name) / "plugin"
@@ -1421,13 +1838,13 @@ class FactoryFlow(FlowBase):
         run = self.active()
         with tempfile.TemporaryDirectory(prefix="factory-ui-", dir="/tmp") as narrow, tempfile.TemporaryDirectory(prefix="factory-ui-", dir="/tmp") as wide:
             first, second = Path(narrow) / "screen.png", Path(wide) / "screen.png"
-            first.write_bytes(b"narrow")
-            second.write_bytes(b"wide")
+            first.write_bytes(png(400))
+            second.write_bytes(png(1200))
             self.agent_returns("reviewer", PASS)
             self.agent_returns("ui-tester", f"VERDICT: PASS\n\n## Browser check\nBrowser: example browser\nScreen: page\nObservation: visible\nNarrow: 400px visible\nWide: 1200px visible\n\n## Screenshots\n- {first}: narrow page\n- {second}: wide page\n")
             self.assertEqual(self.next()["action"], "IDLE")
         captures = list((E.run_dir(self.root, run["id"]) / "screenshots/ui-1").iterdir())
-        self.assertEqual({p.read_bytes() for p in captures}, {b"narrow", b"wide"})
+        self.assertEqual({p.read_bytes() for p in captures}, {png(400), png(1200)})
 
     def test_ui_review_requires_browser_observation(self):
         self.set_profile(review={"ui_paths": ["svc/ui/*"]})
@@ -1451,7 +1868,7 @@ class FactoryFlow(FlowBase):
         self.to_review(extra_files=["ui/page.txt"])
         with tempfile.TemporaryDirectory(prefix="factory-ui-", dir="/tmp") as folder:
             shot = Path(folder) / "screen.png"
-            shot.write_bytes(b"capture")
+            shot.write_bytes(png(400))
             self.agent_returns("reviewer", PASS)
             self.agent_returns("ui-tester", f"VERDICT: PASS\n\n## Browser check\nBrowser: example browser\nScreen: page\nObservation: visible\nNarrow: visible\nWide: visible\n\n## Screenshots\n- {shot}: narrow and wide page\n")
             self.next()

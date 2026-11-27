@@ -14,7 +14,7 @@ PROTECTED = ("bin/", "lib/", "hooks/", "tests/", "skills/init/", "skills/run/", 
              "skills/eval/", ".claude-plugin/", "agents/", "roles/learner.md")
 EDITABLE = re.compile(r"(?:roles/[a-z0-9-]+\.md|skills/[a-z0-9-]+/SKILL\.md)")
 KINDS = (("commit subject", "commit-subject"), ("uncommitted", "uncommitted"), ("tenant data", "tenant-data"),
-         ("submodule pointer", "submodule-pointer"), ("protected file", "protected-file"),
+         ("submodule pointer", "submodule-pointer"), ("gitlink", "submodule-pointer"), ("protected file", "protected-file"),
          ("no commits", "no-commits"), ("profile.json", "profile-tamper"), ("branch", "branch"))
 
 
@@ -60,8 +60,6 @@ def collect(root):
 
 def pending_signals(root):
     """Signals with enough fresh runs that no learner change has covered yet, most urgent first."""
-    if not git(PLUGIN_ROOT, "rev-parse", "HEAD", check=False):
-        return []          # learning needs a committed baseline
     ledger = read_json(ledger_path(root), {})
     out = []
     for key, items in collect(root).items():

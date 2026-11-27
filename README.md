@@ -90,6 +90,31 @@ integrations. Runners dispatch the actions from `factory next` and feed complete
 Project gates and Git conventions live in `.factory/profile.json`. If UI builders need the
 `emil-design-eng` skill without a native skill tool, set `review.ui_skill_file` to its local
 `SKILL.md`. Use `UI-Proof: screenshots` on a ticket when acceptance requires visual evidence.
+The plan approval covers that header. The UI tester runs for a screenshot ticket, a brief marked
+`UI: yes`, or an actual change matching `review.ui_paths`. For projects that require an isolated live
+stack, configure `review.ui_preflight` with a `repo`, a read-only `cmd`, and optional `requires`.
+The probe checks the project's specific stack and any required login or fixture. It exits nonzero
+if a prerequisite fails, or prints a `Proof: ...` observation on success. The Factory checks before
+research for screenshot tickets, before build for UI declared in research, and before the gates when
+the build reveals UI files. The gate record carries the probe evidence alongside the tested commits.
+The tester still records browser observations and the required screenshots on the tested checkout.
+
+`factory next --ticket <ticket>` runs one ticket and stops after its outcome. `factory next` works
+the queue and can stack on reviewed queue deliveries. New research briefs declare the exact
+Factory-pinned SHAs for the affected repos in `BASES`. Build branches and gates keep those SHAs.
+After reviewing and merging a delivery, run
+`factory confirm-merge <ticket>`. It checks the reviewed commits on each affected repo's configured
+`base` ref, records the evidence and marks the ticket done. For a squash or rebase, pass
+`--confirmation '…'` with the merge evidence for the affected refs. The integration pipeline owns
+umbrella gitlinks. A dependent single-ticket run uses the configured bases after its blockers are done.
+
+`factory pause <run>` holds an active build in place. An outstanding result has unknown agent
+liveness and may still arrive while paused. If the operator confirms the old agent has stopped and
+needs a retry, use `factory release <run> <stem>` to invalidate its spawn. Use `factory resume <run>`
+followed by `factory next`, or `/factory:run resume <run>`, to continue with the same checkout and
+evidence. New run records include the loaded plugin manifest version, Git commit when available, and
+a hash of the runtime files. A packaged install can deliver tickets and collect learning signals.
+Learning runs require a committed Factory source checkout for replay and adoption.
 
 Set `simple_builder_haiku_first` to `true` in the profile to use Haiku for the first builder on
 a fresh `simple` ticket when the runner supports Claude model aliases. Later attempts use Sonnet.

@@ -65,6 +65,11 @@ Rules for filling it:
 - **conventions:** from CLAUDE.md and `git log`, not invented. `forbidden_paths`: files the pipeline
   owns (version files).
 - **review.security_paths / ui_paths:** globs on repo-prefixed paths (`frontend/src/auth/*`).
+- **review.ui_preflight:** optionally configure a gate-style `repo`, `cmd` and `requires` for projects
+  with an isolated live UI stack. Use a read-only probe that checks the configured stack and whatever
+  login or fixture the planned browser interactions require. It should return nonzero on missing
+  prerequisites and print one `Proof: ...` stdout line naming what it observed on success. Keep
+  secrets out of command text and output. The Factory bounds the command to 30 seconds.
 - **rules:** only what an agent cannot learn from `CLAUDE.md` or the code. Usually empty.
 - **inputs:** every manifest, lockfile and CI file the gates depend on (values `null`; verify fills
   hashes).

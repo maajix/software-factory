@@ -77,13 +77,18 @@ def status_paths(repo, *, check=True):
                 yield code, next(entries)
 
 
+def path_has_prefix(path, prefix):
+    prefix = prefix.rstrip("/")
+    return path.rstrip("/") == prefix or path.startswith(prefix + "/")
+
+
 def dirty_paths(repo, ignore_prefixes=(), *, check=True):
     """Changed tracked files and untracked files, minus sandbox placeholders and ignored prefixes."""
     out = []
     for code, path in status_paths(repo, check=check):
         if code == "??" and path.rstrip("/").split("/")[0] in SANDBOX_PLACEHOLDERS:
             continue
-        if any(path.rstrip("/") == p.rstrip("/") or path.startswith(p.rstrip("/") + "/") for p in ignore_prefixes):
+        if any(path_has_prefix(path, prefix) for prefix in ignore_prefixes):
             continue
         out.append(path)
     return out
@@ -112,7 +117,27 @@ def factory_dir(root):
     return Path(root) / ".factory"
 
 
-def factory_sha():
-    r = subprocess.run(["git", "-C", str(PLUGIN_ROOT), "rev-parse", "--short", "HEAD"],
-                       capture_output=True, text=True)
-    return r.stdout.strip() or "uncommitted"
+def factory_commit():
+    if git(PLUGIN_ROOT, "rev-parse", "--show-toplevel", check=False) == str(PLUGIN_ROOT):
+        return git(PLUGIN_ROOT, "rev-parse", "--verify", "HEAD", check=False) or None
+    return None
+
+
+def factory_identity():
+    manifest = PLUGIN_ROOT / ".claude-plugin/plugin.json"
+    try:
+        version = (read_json(manifest) or {}).get("version")
+    except (OSError, ValueError, AttributeError):
+        version = None
+    if not isinstance(version, str) or not version.strip():
+        version = None
+    commit = factory_commit()
+    digest = hashlib.sha256()
+    files = {path for pattern in ("bin/*", "lib/factory/*.py", "roles/*.md", "agents/*.md", "skills/**/*", "codex/skills/**/*",
+                                  "hooks/*", ".claude-plugin/plugin.json")
+             for path in PLUGIN_ROOT.glob(pattern) if path.is_file()}
+    for path in sorted(files):
+        digest.update(path.relative_to(PLUGIN_ROOT).as_posix().encode() + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return {"version": version, "commit": commit, "runtime_sha256": digest.hexdigest() if files else None,
+            "origin": "git" if commit else "package" if version else "unknown"}

@@ -25,6 +25,9 @@ def review(root, name):
             tickets = [t for t in candidates if t.type in cfg["build_types"] and t.status in ready and T.awaiting_plan(t, cfg)]
             if not tickets:
                 raise FactoryError(f"No finished issue plans waiting for approval for {name}.")
+            for ticket in tickets:
+                if ticket.ui_proof not in (None, "screenshots"):
+                    raise FactoryError(f"{ticket.ref}: use 'UI-Proof: screenshots' for required visual evidence.")
             active = E.state(root).get("active")
             if active and any(t.path == E.load_run(root, active).get("ticket") for t in tickets):
                 raise FactoryError("The plan belongs to an active run. Finish that run before reopening it for plan review.")

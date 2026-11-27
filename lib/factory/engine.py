@@ -25,8 +25,8 @@ from . import signals as S
 from . import stack as K
 from . import tracker as T
 from .hooks import READ_ONLY
-from .util import (FACTORY_BIN, PLUGIN_ROOT, FactoryError, atomic_write_text, dirty_paths, factory_dir, factory_sha, git, git_ok,
-                   now, read_json, write_json)
+from .util import (FACTORY_BIN, PLUGIN_ROOT, FactoryError, atomic_write_text, dirty_paths, factory_commit, factory_dir, factory_identity, git, git_ok,
+                   now, path_has_prefix, read_json, write_json)
 
 ROLES = PLUGIN_ROOT / "roles"
 MODELS = {"researcher": "opus", "builder": "opus", "reviewer": "opus", "security": "claude-mythos-5-2",
@@ -195,11 +195,23 @@ def archive_screenshots(dest, stem, text):
         source = Path(path)
         if source.parent.is_symlink() or source.is_symlink() or not source.is_file():
             continue
+        try:
+            data = source.read_bytes()
+        except OSError:
+            continue
+        png = (data.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR") and len(data) > 45
+               and int.from_bytes(data[16:20], "big") and int.from_bytes(data[20:24], "big")
+               and data.endswith(b"IEND\xaeB`\x82"))
+        jpeg = len(data) > 32 and data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9")
+        webp = (len(data) > 20 and data.startswith(b"RIFF") and data[8:16] in (b"WEBPVP8 ", b"WEBPVP8L", b"WEBPVP8X")
+                and int.from_bytes(data[4:8], "little") == len(data) - 8)
+        if not (png or jpeg or webp):
+            continue
         relative = Path("screenshots") / stem / source.name
         if relative.as_posix() in screenshots.values():
             relative = relative.with_name(f"{source.stem}-{_sha(path)[:12]}{source.suffix}")
         (dest / relative).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, dest / relative)
+        (dest / relative).write_bytes(data)
         screenshots[path] = relative.as_posix()
     return screenshots
 
@@ -235,6 +247,9 @@ def archive_run(root, prof, run):
                             captures = archive_screenshots(bundle, stem, path.read_text())
                         else:
                             for rel in captures.values():
+                                digest = run.get("ui_image_sha", {}).get(rel)
+                                if digest and _file_sha(source / rel) != digest:
+                                    raise OSError(f"UI evidence changed at {source / rel}")
                                 (bundle / rel).parent.mkdir(parents=True, exist_ok=True)
                                 shutil.copyfile(source / rel, bundle / rel)
                         screenshots.update(captures)
@@ -299,6 +314,7 @@ def spawn(root, prof, run, roles_and_stems, context, extra="", *, instructions=N
                 and stem not in run.get("spawn_ids", {})):
             model = "haiku"
         n = run["spawn_seq"] = run.get("spawn_seq", 0) + 1
+        run.pop(f"asked:{stem}", None)
         run.setdefault("spawn_ids", {})[stem] = n
         prompt_file = runs_dir(root) / run["id"] / "prompts" / f"{stem}.md"
         prompt_file.parent.mkdir(parents=True, exist_ok=True)
@@ -322,7 +338,7 @@ def spawn(root, prof, run, roles_and_stems, context, extra="", *, instructions=N
     if run["type"] == "learn" or not all(role in READ_ONLY for role, _ in roles_and_stems):
         run.pop("fingerprint", None)
     elif not set(stems) <= set((run.get("fingerprint") or {}).get("skip", [])):
-        run["fingerprint"] = {"skip": stems, "state": fingerprint(root, prof, run, stems)}
+        run["fingerprint"] = {"skip": stems, "state": fingerprint(root, prof, run, stems), "format": 2}
     # else: a respawn inside a running read-only phase keeps the phase's fingerprint
     return {"action": "SPAWN", "run": run["id"], "agents": agents}
 
@@ -334,14 +350,48 @@ def spawn(root, prof, run, roles_and_stems, context, extra="", *, instructions=N
 
 def _repo_state(path, skip_prefixes=()):
     files = {rel: _file_sha(Path(path) / rel) for rel in dirty_paths(path, skip_prefixes, check=False)}
-    return {"branch": git(path, "branch", "--show-current", check=False),
-            "head": git(path, "rev-parse", "--verify", "--quiet", "HEAD", check=False) or "none", "files": files}
+    head = git(path, "rev-parse", "--verify", "--quiet", "HEAD", check=False) or "none"
+    staged = G.gitlinks(path, "--cached") if head != "none" else {}
+    return {"branch": git(path, "branch", "--show-current", check=False), "head": head,
+            "files": {**files, **staged}}
 
 
 def repo_checkout(root, prof):
     skip = (".factory/", prof["tracker"]["root"].rstrip("/") + "/")
-    return {r["path"]: _repo_state(Path(root) / r["path"], skip if r["path"] == "." else ())
-            for r in prof["repos"]}
+    paths = {r["path"] for r in prof["repos"]} | {"."}
+    return {name: _repo_state(Path(root) / name, skip if name == "." else ()) for name in sorted(paths)}
+
+
+def _outside_repo_state(root, prof, name):
+    skip = (".factory/", prof["tracker"]["root"]) if name == "." else (".factory/",)
+    return _repo_state(Path(root) / name, skip)
+
+
+def repo_changes(root, name, before, after):
+    changes = [f"{k} {before[k] or '(detached)'} -> {after[k] or '(detached)'}"
+               for k in ("branch", "head") if before[k] != after[k]]
+    if before["head"] != after["head"] and "none" not in (before["head"], after["head"]):
+        changes.extend(f"gitlink {p}" for p in G.gitlinks(Path(root) / name, before["head"], after["head"], check=False))
+    for path in sorted(before["files"].keys() | after["files"].keys()):
+        old, new = before["files"].get(path, ""), after["files"].get(path, "")
+        if old != new:
+            changes.append(f"staged gitlink {path}" if old.startswith(":") or new.startswith(":") else path)
+    return changes
+
+
+def outside_changes(root, prof, run):
+    out = []
+    for name, before in run.get("outside_repos", {}).items():
+        if name in run["repos"]:
+            continue
+        if name == ".":
+            # Factory 1.1.1 included tracker files in the saved umbrella snapshot.
+            before = {**before, "files": {path: digest for path, digest in before["files"].items()
+                                          if not path_has_prefix(path, prof["tracker"]["root"])}}
+        changes = repo_changes(root, name, before, _outside_repo_state(root, prof, name))
+        if changes:
+            out.append(f"repo {name}: {', '.join(changes[:5])}")
+    return out
 
 
 def fingerprint(root, prof, run, skip_stems):
@@ -349,17 +399,16 @@ def fingerprint(root, prof, run, skip_stems):
     ticket, and .factory except what the hook and the engine write while the phase runs. Other tickets are left
     out: the human answers and rejects tickets while the queue runs."""
     out = {f"repo {name}": snapshot for name, snapshot in repo_checkout(root, prof).items()}
-    out["factory plugin"] = _repo_state(PLUGIN_ROOT)
+    out["factory plugin"] = _repo_state(PLUGIN_ROOT) if factory_commit() else factory_identity()
     out["ticket"] = {run["ticket"]: _file_sha(Path(root) / run["ticket"])} if run.get("ticket") else {}
-    out["archived evidence"] = {str(p.relative_to(root)): _file_sha(p)
-                                for directory in archive_dirs(root) for p in directory.glob("*/*")
-                                if p.suffix in (".json", ".md") and p.is_file()}
+    out["archived evidence"] = evidence_hashes(root, archive_dirs(root))
     fd, own = factory_dir(root), f"runs/{run['id']}/"
     fac = {}
     for p in sorted(fd.rglob("*")) if fd.is_dir() else []:
         rel = str(p.relative_to(fd))
         if not p.is_file() or rel in ("hooks.log", "hooks.log.1", "beat", own + "run.json") or rel.endswith(".tmp") or \
                 rel.startswith("evaluations/") or \
+                (rel.startswith(own + "ui-preflight-") and rel.endswith(".log")) or \
                 any(rel.startswith(f"{own}{s}@") or rel == f"{own}prompts/{s}.md" for s in skip_stems):
             continue
         fac[rel] = _file_sha(p)
@@ -367,15 +416,27 @@ def fingerprint(root, prof, run, skip_stems):
     return out
 
 
+def evidence_hashes(root, directories):
+    return {str(p.relative_to(root)): _file_sha(p) for directory in directories
+            for p in directory.rglob("*") if p.is_file() and p.suffix in (".json", ".md", ".png", ".jpg", ".jpeg", ".webp")}
+
+
 def workspace_changes(root, prof, run):
     fp = run.get("fingerprint")
     if not fp:
         return []
     now_state = json.loads(json.dumps(fingerprint(root, prof, run, fp["skip"])))
+    if fp.get("format") != 2:
+        now_state["factory plugin"] = _repo_state(PLUGIN_ROOT)
+        now_state["archived evidence"] = {str(p.relative_to(root)): _file_sha(p) for directory in archive_dirs(root)
+                                          for p in directory.glob("*/*") if p.is_file() and p.suffix in (".json", ".md")}
     out = []
     for key, before in fp["state"].items():
         after = now_state.get(key)
         if after == before:
+            continue
+        if key.startswith("repo "):
+            out.append(f"{key}: {', '.join(repo_changes(root, key[5:], before, after)[:5])}")
             continue
         if isinstance(before, dict) and "files" in before:
             what = [k for k in ("branch", "head") if before[k] != after[k]]
@@ -390,8 +451,8 @@ def workspace_changes(root, prof, run):
 def tampered(root, prof, run, who):
     """Finish the run when the workspace changed while read-only agents ran."""
     changes = workspace_changes(root, prof, run)
-    run.pop("fingerprint", None)
     if changes:
+        run.pop("fingerprint", None)
         finish(run, "needs-human", f"The workspace changed while the {who} ran, although it is "
                                                 f"read-only: " + "; ".join(changes)[:800])
     return bool(changes)
@@ -439,6 +500,8 @@ def finalize_ticket(root, cfg, run):
 def preflight(root, prof):
     """Check the repos before switching them for a ticket."""
     tracker_root = prof["tracker"]["root"]
+    if pointers := G.gitlinks(root, "--cached"):
+        return "repo . has staged gitlinks: " + ", ".join(pointers)
     for repo in prof["repos"]:
         path = Path(root) / repo["path"]
         dirty = dirty_paths(path, (tracker_root, ".factory") if repo["path"] == "." else ())
@@ -453,6 +516,28 @@ def preflight(root, prof):
                       for m in G.missing_requirements(g.get("requires"))})
     if missing:
         return "fast gates need: " + ", ".join(missing)
+    return None
+
+
+def ui_preflight(root, prof, run, phase):
+    probe = prof.get("review", {}).get("ui_preflight")
+    if probe is None:
+        return None
+    if (not isinstance(probe, dict) or not isinstance(probe.get("cmd"), str) or not probe["cmd"].strip()
+            or probe.get("repo") not in {r["path"] for r in prof["repos"]} | {"."}):
+        raise FactoryError("review.ui_preflight needs a command and a configured working repo.")
+    command = {**probe, "id": "ui-preflight", "expect_proof": True}
+    log = runs_dir(root) / run["id"] / f"ui-preflight-{phase}.log"
+    before = repo_checkout(root, prof)
+    evidence = G.run_gate(root, command, log, timeout=30)
+    if before != repo_checkout(root, prof):
+        evidence.update(ok=False, status="fail", reason="probe changed the checkout")
+    proof = {k: v for k, v in evidence.items() if k not in ("log", "tail")}
+    proof["heads"] = {name: repo["head"] for name, repo in before.items()}
+    run.setdefault("ui_preflight", {})[phase] = proof
+    if not evidence["ok"]:
+        detail = evidence.get("reason") or f"exit {evidence['exit']}"
+        return {"action": "STOP", "reason": f"Live UI preflight failed ({detail}). Check {log}, restore the test stack or fixture, then continue this run."}
     return None
 
 
@@ -525,10 +610,12 @@ def new_run(root, prof, ticket, stack):
         check_gate_inputs(root, prof)
     research_bases = {} if reopen else research_checkout(root, prof, stack["stack_bases"])
     rid = allocate_run_id(root, f"{ticket.number}-{ticket.effort[:24]}")
+    identity = factory_identity()
     run = {"id": rid, "type": "ticket", "ticket": ticket.path, "ticket_ref": ticket.ref, "title": ticket.title,
-           "effort": ticket.effort, "contract": ticket.contract, "research_bases": research_bases,
+           "effort": ticket.effort, "contract": ticket.contract, "research_bases": research_bases, "brief_version": 2,
            "stage": "research", "rounds": {"build": 0, "gate_fail": 0, "review": 0}, "pending": {},
-           "repos": [], "branch": None, "base": {}, "profile_sha": P.sha(root), "factory_sha": factory_sha(),
+           "repos": [], "branch": None, "base": {}, "profile_sha": P.sha(root), "factory_identity": identity,
+           "factory_sha": identity["commit"] or "unknown", "ui_proof": ticket.ui_proof, "target_refs": target_refs(prof),
            "started": now(), "ended": None, "outcome": None, "events": [], **stack}
     if reopen:
         last = prev[-1]
@@ -549,6 +636,8 @@ def new_run(root, prof, ticket, stack):
     run["before_claim"] = before_claim
     run["ticket_sha"] = _sha(T.status_text(source, cfg["status"]["claimed"]))
     run["claim_checkout"] = repo_checkout(root, prof)
+    if "." not in run["repos"]:
+        run["outside_repos"] = {".": _outside_repo_state(root, prof, ".")}
     save_run(root, run)
     return run
 
@@ -606,6 +695,8 @@ def context_for(root, prof, run):
         if role == "researcher":
             lines += [f"- Repos you may plan for:\n{repo_lines}",
                       f"- Branch name must match `{conv.get('branch_regex', '.*')}` and be one kebab-case name used in every touched repo."]
+            lines.append("- Factory-pinned research bases (copy the exact SHAs for REPOS into BASES): " +
+                         json.dumps(run.get("research_bases", {}), sort_keys=True))
             if run.get("previous_brief"):
                 lines.append(f"- Prior research: `{run['previous_brief']}`. Start with the new ticket comments. "
                              "Reuse prior evidence after checking what the answers or intervening code changes affect.")
@@ -617,7 +708,10 @@ def context_for(root, prof, run):
             lines.append(f"- Feature contract: `{contract}` (revision `{run['contract']}`).")
         if role in ("builder", "reviewer", "security", "ui-tester"):
             lines += [f"- Brief: `{result_path(root, run, 'research')}`", f"- Branch: `{run['branch']}`",
-                      "- Repos and bases:\n" + "\n".join(f"  - `{n}` from `{run['base'][n]}`" for n in run["repos"])]
+                      "- Factory-pinned repos and bases (binding for this branch and all evidence):\n" +
+                      "\n".join(f"  - `{n}` from `{run['base'][n]}`" for n in run["repos"])]
+        if ticket_ui_proof(root, run) == "screenshots":
+            lines.append("- UI evidence required by the approved ticket: distinct narrow and wide screenshots.")
         if role == "builder":
             fast = [g for g in prof["gates"] if g["repo"] in run["repos"] and g.get("tier", "fast") == "fast"]
             lines += [f"- Round: {run['rounds']['build']}",
@@ -662,7 +756,7 @@ def overdue(root, run, stem):
 
 def wait_action(run):
     return {"action": "RUN", "run": run["id"], "cmd": factory_command("wait", run["id"]), "timeout_ms": 600000,
-            "note": "Agents of this run are still working. Blocks up to 9 minutes. If it prints RUNNING, run it again."}
+            "note": "Agent results are pending. Blocks up to 9 minutes. If it prints RUNNING, results are still pending."}
 
 
 def respawn_or_fail(root, prof, run, role, stem):
@@ -692,12 +786,91 @@ def respawn_or_fail(root, prof, run, role, stem):
 
 
 def spawn_builder(root, prof, run):
+    if problem := build_checkout_problem(root, prof, run, check_round=False):
+        finish(run, "needs-human", problem)
+        return None
     run["rounds"]["build"] += 1
     run["stage"] = "build"
-    run["outside_repos"] = {r["path"]: _repo_state(Path(root) / r["path"], (".factory/",))
-                            for r in prof["repos"] if r["path"] not in run["repos"]}
+    run["pending"] = {}
+    outside = {r["path"] for r in prof["repos"]} | {"."}
+    run["outside_repos"] = {name: _outside_repo_state(root, prof, name) for name in sorted(outside - set(run["repos"]))}
     run["round_heads"] = {name: git(Path(root) / name, "rev-parse", run["branch"]) for name in run["repos"]}
+    run["build_evidence"] = evidence_hashes(root, [*archive_dirs(root), runs_dir(root) / run["id"]])
+    prompt = runs_dir(root) / run["id"] / "prompts" / f"build-{run['rounds']['build']}.md"
+    run["build_evidence"].pop(str(prompt.relative_to(root)), None)
+    run["build_evidence"].pop(str((prompt.parent.parent / "run.json").relative_to(root)), None)
     return spawn(root, prof, run, [("builder", f"build-{run['rounds']['build']}")], context_for(root, prof, run))
+
+
+def target_refs(prof):
+    return {r["path"]: r["base"] for r in prof["repos"]}
+
+
+def branch_problem(root, name, branch, base, target, start=None):
+    repo = Path(root) / name
+    ref = f"refs/heads/{branch}"
+    head = git(repo, "rev-parse", "--verify", ref, check=False)
+    if not head or any(not git_ok(repo, "merge-base", "--is-ancestor", pin, head) for pin in (base, start or base)):
+        return f"repo {name}: branch {branch} at {head or '(missing)'} does not descend from its pinned base {base} and round start {start or base}."
+    if git(repo, "rev-list", "--merges", f"{base}..{head}"):
+        return f"repo {name}: branch {branch} contains a merge beyond the pinned base {base}."
+    if target:
+        integrated = git(repo, "rev-parse", "--verify", "--end-of-options", f"{target}^{{commit}}", check=False)
+        common = git(repo, "merge-base", head, integrated, check=False) if integrated else ""
+        if common and not git_ok(repo, "merge-base", "--is-ancestor", common, base):
+            return f"repo {name}: branch {branch} includes {common} from target {target} beyond its pinned base {base}."
+    for entry in git(repo, "reflog", "show", "--format=%H%x09%gs", ref, check=False).splitlines():
+        commit, _, operation = entry.partition("\t")
+        if commit == (start or base):
+            break
+        if operation.startswith(("merge ", "pull", "rebase")):
+            return f"repo {name}: branch {branch} records a merge, pull or rebase at {commit} after {start or base}."
+    return None
+
+
+def build_checkout_problem(root, prof, run, *, check_round=True):
+    if changes := outside_changes(root, prof, run):
+        return "Checkout changed outside the declared repos during the run: " + "; ".join(changes)
+    targets = run.get("target_refs", target_refs(prof))
+    for name in run["repos"]:
+        repo = Path(root) / name
+        branch = git(repo, "branch", "--show-current")
+        if branch != run["branch"]:
+            return f"repo {name}: branch {branch or '(detached)'}, expected {run['branch']}."
+        base = run["base"][name]
+        if base != run.get("research_bases", {}).get(name, base):
+            return f"repo {name}: build base {base} differs from pinned research base {run['research_bases'][name]}."
+        start = run.get("round_heads", {}).get(name) if check_round else None
+        if problem := branch_problem(root, name, branch, base, targets.get(name), start):
+            return problem
+        pointers = G.gitlinks(repo, base, "HEAD").keys() | G.gitlinks(repo, "--cached").keys()
+        if pointers:
+            return f"repo {name}: gitlink changed at {', '.join(sorted(pointers))}. Integration owns submodule pointers."
+    return None
+
+
+def build_evidence_problem(root, run):
+    for path, digest in run.get("build_evidence", {}).items():
+        if _file_sha(Path(root) / path) != digest:
+            return f"Run evidence changed at {path}."
+    return None
+
+
+def ticket_ui_proof(root, run):
+    if "ui_proof" in run:
+        return run["ui_proof"]
+    return T.header((Path(root) / run["ticket"]).read_text(), "UI-Proof")
+
+
+def ui_paths_changed(root, prof, run):
+    globs = prof.get("review", {}).get("ui_paths", [])
+    return bool(globs and any(G.fnmatch.fnmatch(f"{name}/{path}" if name != "." else path, pat)
+                              for name in run["repos"] for path in G.changed_files(root, run, name) for pat in globs))
+
+
+def declared_ui(root, run):
+    return (ticket_ui_proof(root, run) == "screenshots" or
+            line_field(result(root, run, "research"), "UI").lower() == "yes")
 
 
 def round_files(root, run):
@@ -710,8 +883,7 @@ def ui_handoff(root, prof, run):
     path = (prof.get("review") or {}).get("ui_skill_file")
     if not isinstance(path, str) or not path:
         return None
-    brief = result(root, run, "research")
-    if line_field(brief, "UI").lower() != "yes" and run.get("ui_skill_round") != run["rounds"]["build"]:
+    if not declared_ui(root, run) and run.get("ui_skill_round") != run["rounds"]["build"]:
         globs = prof["review"].get("ui_paths", [])
         if not globs or run["rounds"]["build"] == 1 or not any(
                 G.fnmatch.fnmatch(f"{repo}/{path}" if repo != "." else path, pattern)
@@ -775,7 +947,7 @@ def spawn_reviewers(root, prof, run, checkout):
     roles = [("reviewer", f"review-{n}")]
     if any(G.fnmatch.fnmatch(f, pat) for f in files for pat in review.get("security_paths", [])):
         roles.append(("security", f"security-{n}"))
-    if any(G.fnmatch.fnmatch(f, pat) for f in files for pat in review.get("ui_paths", [])):
+    if declared_ui(root, run) or ui_paths_changed(root, prof, run):
         roles.append(("ui-tester", f"ui-{n}"))      # every round: a backend-only fix can still break the screen
     run["stage"], run["review_stems"] = "review", [s for _, s in roles]
     run["review_base_heads"] = run.get("reviewed_heads", {})
@@ -786,10 +958,35 @@ def spawn_reviewers(root, prof, run, checkout):
 def advance(root, prof, run):
     """Return the next action for this run, or None when it reached an end state."""
     stage = run["stage"]
+    if run.get("paused"):
+        resume = factory_command("resume", run["id"])
+        return {"action": "STOP", "reason": f"Run {run['id']} is paused. Use `{resume}` and continue with /factory:run."}
+    if stage == "build":
+        stem = f"build-{run['rounds']['build']}"
+        text = result(root, run, stem)
+        if text is None and stem in run["pending"].values():
+            return respawn_or_fail(root, prof, run, "builder", stem)
+    if run.get("factory_identity") and run["factory_identity"] != factory_identity():
+        return {"action": "STOP", "reason": "The loaded Factory runtime differs from this run's recorded identity. Restore it to continue."}
+    if P.sha(root) != run["profile_sha"]:
+        finish(run, "needs-human", "The factory profile changed since this run started. Check the gates before reopening.")
+        return None
     if stage == "research":
         text = result(root, run, "research")
         if text is None:
             if not any(e["event"] == "spawn" for e in run["events"]):
+                if changed_contract(root, prof, run):
+                    return None
+                if changes := outside_changes(root, prof, run):
+                    finish(run, "needs-human", "Checkout changed during research preflight: " + "; ".join(changes))
+                    return None
+                for name, sha in run.get("research_bases", {}).items():
+                    if git(Path(root) / name, "rev-parse", "HEAD") != sha:
+                        finish(run, "needs-human", f"repo {name}: research checkout changed from pinned commit {sha}.")
+                        return None
+                if ticket_ui_proof(root, run) == "screenshots":
+                    if action := ui_preflight(root, prof, run, "before-research"):
+                        return action
                 return spawn(root, prof, run, [("researcher", "research")], context_for(root, prof, run))
             return respawn_or_fail(root, prof, run, "researcher", "research")
         if tampered(root, prof, run, "researcher"):
@@ -805,19 +1002,26 @@ def advance(root, prof, run):
             return None
         return start_build(root, prof, run, text)
     if stage == "build":
-        stem = f"build-{run['rounds']['build']}"
-        text = result(root, run, stem)
-        if text is None:
-            return respawn_or_fail(root, prof, run, "builder", stem)
         if changed_contract(root, prof, run):
             return None
+        if problem := build_checkout_problem(root, prof, run):
+            finish(run, "needs-human", problem)
+            return None
+        if problem := build_evidence_problem(root, run):
+            finish(run, "needs-human", problem)
+            return None
+        if not run["rounds"]["build"]:
+            if declared_ui(root, run):
+                if action := ui_preflight(root, prof, run, "before-build"):
+                    return action
+            return spawn_builder(root, prof, run)
+        if text is None:
+            return respawn_or_fail(root, prof, run, "builder", stem)
         v = verdict(text)
         if v == "DONE":
-            outside = [name for name, before in run.get("outside_repos", {}).items()
-                       if _repo_state(Path(root) / name, (".factory/",)) != before]
-            if outside:
-                finish(run, "needs-human", "Builder changed repos outside declared repos: " + ", ".join(outside))
-                return None
+            if declared_ui(root, run) or ui_paths_changed(root, prof, run):
+                if action := ui_preflight(root, prof, run, f"before-gate-{run['rounds']['build']}"):
+                    return action
             problem = ui_skill_problem(root, prof, run, stem)
             if problem:
                 if run.get("ui_skill_round") == run["rounds"]["build"]:
@@ -829,25 +1033,40 @@ def advance(root, prof, run):
                                "the Skill tool if it is not attached. Check your UI change against it, "
                                "fix what it finds, commit, and report again.")
                 return spawn_builder(root, prof, run)
+            path = result_path(root, run, stem)
+            if path is None or path.read_text() != text:
+                finish(run, "needs-human", f"Builder evidence for {stem} changed before the gate.")
+                return None
+            for file in (path, path.with_suffix(".prov.json")):
+                run.setdefault("build_evidence", {})[str(file.relative_to(root))] = _file_sha(file)
             run["stage"] = "gate"
+            run["pending"] = {}
             return start_gate(root, run)
         finish(run, "needs-human",
                f"Builder reported {v}: " + (section(text, "Blocked") or text.splitlines()[0])[:800])
         return None
     if stage == "gate":
-        n = str(run["rounds"]["build"])
-        token = run.get("gate_token", {}).get(n)
-        if not token:
-            return start_gate(root, run)
-        gfile = runs_dir(root) / run["id"] / f"gate-{n}.json"
-        g = _json_or_none(gfile)
-        if not isinstance(g, dict) or g.get("token") != token:
-            return gate_action(run)
         if changed_contract(root, prof, run):
             return None
-        if P.sha(root) != run["profile_sha"]:
-            finish(run, "needs-human", "The factory profile changed since this run started. Check the gates before reopening.")
+        if problem := build_evidence_problem(root, run):
+            finish(run, "needs-human", problem)
             return None
+        n = str(run["rounds"]["build"])
+        token = run.get("gate_token", {}).get(n)
+        gfile = runs_dir(root) / run["id"] / f"gate-{n}.json"
+        g = _json_or_none(gfile)
+        if token and isinstance(g, dict) and g.get("token") == token:
+            digest = _file_sha(gfile)
+            if run.setdefault("gate_sha", {}).setdefault(n, digest) != digest:
+                finish(run, "needs-human", f"Gate evidence changed at {gfile}.")
+                return None
+        if problem := build_checkout_problem(root, prof, run):
+            finish(run, "needs-human", problem)
+            return None
+        if not token:
+            return start_gate(root, run)
+        if not isinstance(g, dict) or g.get("token") != token:
+            return gate_action(run)
         if g.get("checkout_changed"):
             finish(run, "needs-human", "The checkout changed while the gates ran in " +
                    ", ".join(g["checkout_changed"]) + ". Review the checkout before reopening.")
@@ -860,13 +1079,17 @@ def advance(root, prof, run):
                 return None
             event(run, "gate-refresh", reason="Checkout differs from the gate report or the report has no checkout.")
             return start_gate(root, run)
-        run.setdefault("gate_sha", {})[n] = _file_sha(gfile)
         skipped = [r for r in g["results"] if r["status"] == "skipped"]
         if skipped:
             finish(run, "needs-human", "Gates not run on this machine, so the change is not verified: " +
                    "; ".join(f"`{r['id']}` ({r.get('reason')})" for r in skipped))
             return None
         if g["ok"]:
+            probe = run.get("ui_preflight", {}).get(f"before-gate-{n}", {})
+            heads = {name: repo["head"] for name, repo in checkout.items()}
+            if (declared_ui(root, run) or ui_paths_changed(root, prof, run)) and probe.get("heads") != heads:
+                if action := ui_preflight(root, prof, run, f"before-review-{n}"):
+                    return action
             return spawn_reviewers(root, prof, run, checkout)
         run["rounds"]["gate_fail"] += 1
         if run["rounds"]["gate_fail"] > MAX_GATE_FAILS:
@@ -879,6 +1102,17 @@ def advance(root, prof, run):
         missing = [s for s, t in texts.items() if t is None]
         if missing:
             return respawn_or_fail(root, prof, run, REVIEW_ROLES[missing[0].split("-")[0]], missing[0])
+        if (declared_ui(root, run) or ui_paths_changed(root, prof, run)) and not any(
+                stem.startswith("ui-") for stem in run["review_stems"]):
+            # An older run can already be in review without its required tester.
+            if tampered(root, prof, run, "reviewers") or changed_contract(root, prof, run):
+                return None
+            if action := ui_preflight(root, prof, run, "before-review"):
+                return action
+            stem = f"ui-{run['rounds']['review']}"
+            run["review_stems"].append(stem)
+            run["pending"] = {}
+            return spawn(root, prof, run, [("ui-tester", stem)], context_for(root, prof, run))
         if tampered(root, prof, run, "reviewers"):
             return None
         if changed_contract(root, prof, run):
@@ -906,7 +1140,7 @@ def advance(root, prof, run):
                 if not stem.startswith("ui-"):
                     continue
                 check = section(text, "Browser check")
-                visual = T.header((Path(root) / run["ticket"]).read_text(), "UI-Proof") == "screenshots"
+                visual = ticket_ui_proof(root, run) == "screenshots"
                 fields = ["Browser", "Screen", "Observation"] + (["Narrow", "Wide"] if visual else [])
                 if not all(re.search(rf"(?im)^{field}:[ \t]*\S", check) for field in fields):
                     finish(run, "needs-human", "UI review supplied no browser check.")
@@ -917,10 +1151,12 @@ def advance(root, prof, run):
                                       section(text, "Screenshots"))
                 views = {view: {path for path, caption in captions if path in images and
                                 re.search(rf"\b{view}\b", caption, re.I)} for view in ("narrow", "wide")}
-                if visual and not any(n != w for n in views["narrow"] for w in views["wide"]):
+                if visual and not any(_file_sha(local / images[n]) != _file_sha(local / images[w])
+                                      for n in views["narrow"] for w in views["wide"]):
                     finish(run, "needs-human", "UI review supplied no required screenshots.")
                     return None
                 run.setdefault("ui_captures", {})[stem] = images
+                run.setdefault("ui_image_sha", {}).update({rel: _file_sha(local / rel) for rel in images.values()})
             return deliver(root, prof, run, texts)
         if run["rounds"]["review"] >= MAX_REVIEW_ROUNDS:
             finish(run, "needs-human", f"Review still asks for changes after {MAX_REVIEW_ROUNDS} rounds; see run {run['id']}.")
@@ -965,13 +1201,25 @@ def start_build(root, prof, run, brief):
     repos = [x.strip().strip("`") for x in line_field(brief, "REPOS").split(",") if x.strip()]
     rx = prof["conventions"].get("branch_regex")
     problems = []
-    if not branch or (rx and not re.match(rx, branch)):
+    if not branch or (rx and not re.match(rx, branch)) or not git_ok(root, "check-ref-format", "--branch", branch):
         problems.append(f"BRANCH '{branch}' does not match {rx}")
     unknown = [r for r in repos if r not in names]
-    if not repos or unknown:
+    if not repos or unknown or len(set(repos)) != len(repos):
         problems.append(f"REPOS must list repos from the profile; unknown: {unknown or 'none given'}")
+    bases = {name: (run.get("research_bases", {}).get(name) or run.get("stack_bases", {}).get(name, {}).get("head")
+                    or git(Path(root) / name, "rev-parse", "--verify", f"{names[name]['base']}^{{commit}}"))
+             for name in repos if name in names}
+    requested = T.header(brief, "BASES")
+    if requested is not None or run.get("brief_version") == 2:
+        try:
+            requested = json.loads(requested or "null")
+        except ValueError:
+            requested = None
+        if requested != bases:
+            problems.append("BASES must equal the Factory-pinned SHAs for REPOS: " + json.dumps(bases, sort_keys=True))
     prior = [r for r in all_runs(root) if r.get("ticket") == run["ticket"] and r["id"] != run["id"]]
-    for name in [] if unknown or not branch else repos:
+    targets = run.get("target_refs", target_refs(prof))
+    for name in [] if problems else repos:
         repo = Path(root) / name
         if git_ok(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"):
             owners = [r for r in prior if r.get("branch") == branch and name in r.get("repos", [])]
@@ -979,6 +1227,10 @@ def start_build(root, prof, run, brief):
                 problems.append(f"branch {branch} already exists in {name} and belongs to no earlier run of this ticket")
             elif owners[-1].get("stacked_on", {}) != run.get("stacked_on", {}):
                 problems.append(f"branch {branch} in {name} was built on different dependencies; choose a new branch")
+            elif owners[-1].get("base", {}).get(name) != bases[name]:
+                problems.append(f"branch {branch} in {name} was built on a different pinned base; choose a new branch")
+            elif problem := branch_problem(root, name, branch, bases[name], targets.get(name)):
+                problems.append(problem)
     if problems:
         if not run.get("brief_retry"):
             run["brief_retry"] = True
@@ -987,16 +1239,18 @@ def start_build(root, prof, run, brief):
                          extra="\n# Your first brief was refused\n" + "\n".join(f"- {p}" for p in problems) + "\n")
         finish(run, "needs-human", "Research brief unusable: " + "; ".join(problems))
         return None
+    if declared_ui(root, run):
+        if action := ui_preflight(root, prof, run, "before-build"):
+            return action
+    if changed_contract(root, prof, run):
+        return None
     for name in repos:
         path = Path(root) / name
-        base = (run.get("research_bases", {}).get(name) or run.get("stack_bases", {}).get(name, {}).get("head")
-                or names[name]["base"])
-        run["base"][name] = git(path, "rev-parse", base)
-        if git_ok(path, "rev-parse", "--verify", branch):
+        if git_ok(path, "rev-parse", "--verify", f"refs/heads/{branch}"):
             git(path, "switch", branch)
         else:
-            git(path, "switch", "-c", branch, base)
-    run.update(repos=repos, branch=branch)
+            git(path, "switch", "-c", branch, bases[name])
+    run.update(repos=repos, branch=branch, base=bases)
     event(run, "branches", branch=branch, repos=repos)
     given = (re.findall(r"[a-z]+", line_field(brief, "DIFFICULTY").lower()) or [""])[0]
     run["difficulty"] = given if given in DIFFICULTY_MODELS else "medium"
@@ -1026,6 +1280,9 @@ def deliver(root, prof, run, review_texts):
     if g.get("checkout") != repo_checkout(root, prof) or P.sha(root) != run["profile_sha"]:
         finish(run, "needs-human", "The checkout or profile no longer matches the gate evidence. Run the gates again before delivery.")
         return None
+    if problem := build_checkout_problem(root, prof, run):
+        finish(run, "needs-human", problem)
+        return None
     build = result(root, run, f"build-{run['rounds']['build']}") or ""
     brief = result(root, run, "research") or ""
     verified = []
@@ -1041,13 +1298,18 @@ def deliver(root, prof, run, review_texts):
     ctype = line_field(brief, "COMMIT_TYPE") or "FEAT"
     stacked = "\n".join(f"- `{name}` is stacked on `{base['branch']}` at `{base['head']}`."
                         for name, base in run.get("stack_bases", {}).items() if name in run["repos"])
+    targets = run.get("target_refs", target_refs(prof))
+    integration = "\n".join(f"- `{name}` at `{head}` → `{targets[name]}`."
+                            for name, head in run["reviewed_heads"].items() if head != run["base"][name])
     pr = (f"{ctype}: {run['title']}\n\n## Problem\n{section(brief, 'Problem')}\n\n## Change\n{section(build, 'Change')}\n\n"
           + (f"## Merge order\n{stacked}\n\n" if stacked else "")
+          + f"## Integration targets\n{integration}\n\n"
           + "## Verified\n" + "\n".join(verified) + "\n" + (("\nOpen nits:\n" + "\n".join(nits) + "\n") if nits else ""))
     (runs_dir(root) / run["id"] / "pr.md").write_text(pr)
     pr_path = (archive_path(root, prof, run) / "pr.md").relative_to(root)
     finish(run, "delivered", f"Built on branch `{run['branch']}` in {', '.join(run['repos'])}. "
-                                         f"Review it and merge, or set Status back to open with a comment saying what is wrong. "
+                                         f"After merging the reviewed commits into their repo targets, run `factory confirm-merge {run['ticket_ref']}`. "
+                                         f"To request changes, set Status back to open and leave a comment. "
                                          f"PR text: `{pr_path}`")
     return None
 
@@ -1059,6 +1321,7 @@ def start_learn(root, prof, key, evidence):
     run = {"id": rid, "type": "learn", "stage": "learn", "signal": key, "evidence_runs": evidence["runs"],
            "factory_head": git(PLUGIN_ROOT, "rev-parse", "HEAD"),
            "factory_branch": git(PLUGIN_ROOT, "branch", "--show-current"), "proposal_only": True,
+           "factory_identity": factory_identity(),
            "pending": {}, "rounds": {"build": 0, "review": 0},
            "started": now(), "ended": None, "outcome": None, "events": []}
 
@@ -1281,10 +1544,6 @@ def feature_evidence(root, effort):
         initialized = git(path, "rev-parse", "--show-toplevel", check=False) == str(path.resolve())
         code[name] = {"head": git(path, "rev-parse", "HEAD", check=False) if initialized else None,
                       "dirty": bool(dirty_paths(path, ignored if name == "." else ())) if initialized else None}
-        if name != ".":
-            entry = git(root, "ls-tree", "HEAD", "--", name, check=False)
-            if entry.startswith("160000 commit "):
-                code[name]["parent_head"] = entry.split()[2]
     deliveries = []
     for ticket in feature:
         row = {"ticket": ticket.ref, "path": ticket.path, "status": ticket.status,
@@ -1351,6 +1610,58 @@ def delivery_problem(root, cfg, ticket, tickets, latest):
     return None
 
 
+def confirm_merge(root, name, confirmation=None):
+    if confirmation is not None and (not confirmation.strip() or not confirmation.isprintable()):
+        raise FactoryError("Supply a one-line confirmation identifying the reviewed change and its merge evidence.")
+    with state_lock(root):
+        prof = P.load(root)
+        cfg = tracker_cfg(prof)
+        ticket = T.find(root, cfg, name)
+        tickets, latest = ticket_history(root, cfg)
+        if ticket is None:
+            raise FactoryError(f"Unknown ticket {name}.")
+        run = latest.get(ticket.path, {})
+        if ticket.status != cfg["status"]["ready"] or run.get("outcome") != "delivered":
+            raise FactoryError(f"{name} has no delivery awaiting merge confirmation.")
+        if problem := delivery_problem(root, cfg, ticket, tickets, latest):
+            raise FactoryError(problem)
+        d = run_dir(root, run["id"])
+        number = str(run["rounds"]["build"])
+        gate = d / f"gate-{number}.json"
+        proof = read_json(gate) if _file_sha(gate) == run.get("gate_sha", {}).get(number) else None
+        targets = run.get("target_refs", target_refs(prof))
+        heads = run.get("reviewed_heads", {})
+        if not proof or not proof.get("ok") or any(proof.get("checkout", {}).get(n, {}).get("head") != sha
+                                                   for n, sha in heads.items()):
+            raise FactoryError(f"{name}'s reviewed commits lack matching gate evidence.")
+        observations = []
+        for repo, commit in heads.items():
+            if commit == run["base"].get(repo):
+                continue
+            target = targets.get(repo)
+            if not target:
+                raise FactoryError(f"{repo} has no integration target for this delivery.")
+            path = Path(root) / repo
+            tip = git(path, "rev-parse", "--verify", "--end-of-options", f"{target}^{{commit}}", check=False) or None
+            observed = tip and git_ok(path, "merge-base", "--is-ancestor", commit, tip)
+            if not observed and not confirmation:
+                raise FactoryError(f"repo {repo}: reviewed commit {commit} is not visible on {target}. "
+                                   "For a squash, rebase or other confirmed merge, supply --confirmation with evidence.")
+            observations.append({"repo": repo, "reviewed": commit, "target": target, "target_head": tip,
+                                 "proof": "ancestry" if observed else "operator"})
+        if not observations:
+            raise FactoryError(f"{name} has no changed repo with reviewed commits.")
+        receipt = "Merge confirmed " + json.dumps({"run": run["id"], "repos": observations, "confirmation": confirmation})
+        path = Path(root) / ticket.path
+        if _file_sha(path) != ticket.revision:
+            raise FactoryError(f"{name} changed while verifying the merge. Retry after reviewing the ticket.")
+        if receipt not in path.read_text():
+            T.comment(root, ticket.path, receipt)
+        done = cfg["status"]["done"]
+        T.set_status(root, ticket.path, "done" if "done" in done else done[0])
+        return {"ticket": ticket.ref, "run": run["id"], "repos": observations}
+
+
 def park_deliveries(root, cfg, tickets, latest):
     for path, ticket in tickets.items():
         reason = delivery_problem(root, cfg, ticket, tickets, latest)
@@ -1369,7 +1680,7 @@ def board(root, effort=None):
     stale = T.contract_issues(root, cfg, tickets.values())
     active = state(root).get("active")
     active_run = _json_or_none(runs_dir(root) / active / "run.json") if active else None
-    columns = {name: [] for name in ("Draft", "Plan review", "Backlog", "In progress",
+    columns = {name: [] for name in ("Draft", "Plan review", "Backlog", "In progress", "Awaiting agent result", "Paused",
                                     "Ready for code review", "Needs attention", "Done / closed")}
     for t in tickets.values():
         if t.type not in cfg["build_types"] or (effort is not None and t.effort != effort):
@@ -1379,7 +1690,13 @@ def board(root, effort=None):
             column = "Done / closed"
         elif t.status == status["claimed"]:
             if active_run and active_run.get("ticket") == t.path:
-                column = "In progress"
+                stage = run_status(root, active_run)
+                if active_run.get("paused"):
+                    column, note = "Paused", stage
+                elif stage.startswith("awaiting"):
+                    column, note = "Awaiting agent result", stage
+                else:
+                    column, note = "In progress", stage
             else:
                 column, note = "Needs attention", "Claimed without an active factory run"
         elif t.status in (status["needs_human"], status["parked"]) or note:
@@ -1452,6 +1769,8 @@ def _next_action(root, force_ticket, note, learn_only):
                 except OSError as e:
                     return {"action": "STOP", "reason": f"Could not finish storing run {rid}: {e}. Retry factory next."}
             set_active(root, None)
+            if run.get("queue_mode") is False:
+                return {"action": "IDLE", "summary": status_lines(root)}
             continue
         if learn_only:
             return {"action": "IDLE", "summary": status_lines(root)}
@@ -1465,7 +1784,9 @@ def _next_action(root, force_ticket, note, learn_only):
         park_deliveries(root, cfg, tickets, latest)
         if not force_ticket:
             pending = S.pending_signals(root)
-            if pending and dirty_paths(PLUGIN_ROOT):
+            if pending and not factory_commit():
+                note[:] = ["learning skipped: the Factory runtime has no source Git commit"]
+            elif pending and dirty_paths(PLUGIN_ROOT):
                 note[:] = ["learning skipped: the factory checkout has uncommitted changes"]
             elif pending:
                 key, evidence = pending[0]
@@ -1486,12 +1807,18 @@ def _next_action(root, force_ticket, note, learn_only):
             entry = next((pair for pair in queue if pair[0].path == chosen.path), None)
             if entry is None:
                 return {"action": "STOP", "reason": f"{chosen.ref} is not runnable. Check its status and dependencies."}
+            if entry[1]["stacked_on"]:
+                return {"action": "STOP", "reason": f"{chosen.ref} needs confirmed merges for its dependencies before a single-ticket run. "
+                        "Confirm the delivered dependencies or run the queue to build on reviewed branches."}
         else:
             entry = next(queue, None)
         if entry is None:
             return {"action": "IDLE", "summary": status_lines(root)}
-        force_ticket = None
         ticket, plan = entry
+        plan["queue_mode"] = not force_ticket
+        force_ticket = None
+        if ticket.ui_proof not in (None, "screenshots"):
+            return {"action": "STOP", "reason": f"{ticket.ref}: use 'UI-Proof: screenshots' for required visual evidence."}
         blocked = preflight(root, prof)
         if blocked:
             return {"action": "STOP", "reason": blocked}
@@ -1520,10 +1847,25 @@ def release(root, rid, stem):
         run = load_run(root, rid)
         if run.get("ended"):
             raise FactoryError(f"run {rid} has already finished")
+        if state(root).get("active") != rid or stem not in run["pending"].values():
+            raise FactoryError(f"{stem} is not pending in active run {rid}.")
         run["pending"] = {k: v for k, v in run["pending"].items() if v != stem}
         run.setdefault("spawn_ids", {})[stem] = None      # a late result of the released agent never counts
         event(run, "released-by-human", stem=stem)
         save_run(root, run)
+
+
+def set_pause(root, rid, paused):
+    with state_lock(root):
+        run = load_run(root, rid)
+        if state(root).get("active") != rid or run.get("ended") or run["stage"] != "build":
+            raise FactoryError(f"Run {rid} has no active build to pause or resume.")
+        if paused and not run["pending"]:
+            raise FactoryError(f"Run {rid} has no pending builder to pause.")
+        if bool(run.get("paused")) != paused:
+            run["paused"] = paused
+            event(run, "paused-by-human" if paused else "resumed-by-human")
+            save_run(root, run)
 
 
 def wait_agents(root, rid, wait=540, poll=5):
@@ -1532,6 +1874,8 @@ def wait_agents(root, rid, wait=540, poll=5):
     while True:
         with state_lock(root):
             run = load_run(root, rid)
+            if run.get("paused"):
+                return "PAUSED"
             missing = [f"{s}#{run.get('spawn_ids', {}).get(s)}" for s in run["pending"].values()
                        if not overdue(root, run, s) and result(root, run, s) is None]
         if not missing:
@@ -1608,17 +1952,23 @@ def gate_run(root, rid, token=None):
     if run["stage"] != "gate" or not token or token != run.get("gate_token", {}).get(str(n)):
         raise FactoryError(f"Gate round {n} of run {rid} is no longer active.")
     checkout = repo_checkout(root, prof)
-    touched = G.touched_repos(root, prof, run)
-    problems = G.check_conventions(root, prof, run, run["repos"])
-    if not touched:
-        problems.append("no commits on the run branch in any repo")
     results = []
     profile_matches = P.sha(root) == run["profile_sha"]
-    if profile_matches:
+    problem = build_checkout_problem(root, prof, run) if profile_matches else ".factory/profile.json changed during the run"
+    problem = problem or build_evidence_problem(root, run)
+    if not problem and run.get("factory_identity") and run["factory_identity"] != factory_identity():
+        problem = "The loaded Factory runtime differs from this run's recorded identity."
+    if not problem and changed_contract(root, prof, run):
+        problem = run["finish_reason"]
+    problems = [problem] if problem else G.check_conventions(root, prof, run, run["repos"])
+    if not problem:
+        touched = G.touched_repos(root, prof, run)
+        if not touched:
+            problems.append("no commits on the run branch in any repo")
         for name in touched:
             for g in G.gates_for(prof, name, G.changed_files(root, run, name, checkout[name]["head"])):
                 results.append(G.run_gate(root, g, runs_dir(root) / rid / f"gate-{n}" / f"{g['id'].replace(':', '_')}.log"))
-    problems += [p for p in G.check_conventions(root, prof, run, run["repos"]) if p not in problems]
+        problems += [p for p in G.check_conventions(root, prof, run, run["repos"]) if p not in problems]
     if not profile_matches or P.sha(root) != run["profile_sha"]:
         problems.append(".factory/profile.json changed during the run")
     after = repo_checkout(root, prof)
@@ -1630,7 +1980,8 @@ def gate_run(root, rid, token=None):
         current = load_run(root, rid)
         if current["stage"] == "gate" and current["rounds"]["build"] == n and current.get("gate_token", {}).get(str(n)) == token:
             write_json(runs_dir(root) / rid / f"gate-{n}.json", {"ok": ok, "problems": problems, "results": results, "t": now(),
-                                                               "token": token, "checkout": checkout, "checkout_changed": changed})
+                                                               "token": token, "checkout": checkout, "checkout_changed": changed,
+                                                               "base": run["base"], "ui_preflight": run.get("ui_preflight", {})})
 
 
 def status_lines(root):
@@ -1638,7 +1989,7 @@ def status_lines(root):
     runs = all_runs(root)
     for r in runs[-15:]:
         rows.append(f"{r['id']}  {r.get('ticket_ref') or r.get('signal')}  {r['stage']}  "
-                    f"build rounds {r['rounds'].get('build')}  {r.get('outcome') or 'running'}")
+                    f"build rounds {r['rounds'].get('build')}  {run_status(root, r)}")
         if r.get("type") == "learn" and r.get("finish_reason"):
             rows.append("  " + r["finish_reason"].splitlines()[0][:300])
     if P.path(root).is_file():
@@ -1654,3 +2005,14 @@ def status_lines(root):
                     ticket.path not in claims):
                 rows.append(f"{ticket.ref}: claimed without an active factory run")
     return "\n".join(rows) or "no runs yet"
+
+
+def run_status(root, run):
+    if run.get("outcome"):
+        return run["outcome"]
+    missing = [f"{stem}#{run.get('spawn_ids', {}).get(stem)}" for stem in run["pending"].values()
+               if result_path(root, run, stem) is None]
+    prefix = "paused" if run.get("paused") else ""
+    if missing:
+        return (prefix + " " if prefix else "") + "awaiting " + ", ".join(missing) + " (agent liveness unknown)"
+    return prefix or "ready to advance"

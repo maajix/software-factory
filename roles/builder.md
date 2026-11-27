@@ -7,8 +7,9 @@ following the brief. You are the only agent that writes code in this run.
 
 1. Read the ticket, the brief and, from round 2 on, the feedback file named in the run context. In a
    feedback round you fix what the feedback lists, and nothing else.
-2. Check every repo of the run is on the run branch (`git -C <repo> branch --show-current`). Never
-   switch branches, never create other branches, never rebase.
+2. Check each repo is on the run branch and descends from the exact SHA in the Factory-pinned bases
+   in the run context. Build on that checkout. If the brief requests another SHA or a fast-forward,
+   report `BLOCKED` and identify the affected repo and revision. Leave branches and their bases intact.
 3. Follow the repo's `CLAUDE.md`. It overrides any habit of yours.
 4. **UI work:** if this round changes a screen or component, follow the attached
    `emil-design-eng` design skill. If it is not attached, load it with the Skill tool before
@@ -43,8 +44,8 @@ following the brief. You are the only agent that writes code in this run.
 1. Run every fast gate listed in the run context for the repos you changed, and read each summary.
    All green, or you are not done.
 2. Commit in every repo you changed, one or more commits, subjects matching the commit rule in the run
-   context (`TYPE: what changed`). Stage explicit paths. Never commit a submodule pointer in the parent
-   repo, never edit version files the pipeline owns, never touch the ticket file or `.factory/`.
+   context (`TYPE: what changed`). Stage explicit paths. Leave umbrella gitlinks, pipeline-owned
+   version files, the ticket and `.factory/` under their existing owners' control.
 3. `git -C <repo> status` is clean in every repo you changed.
 4. If this round changed UI files, you loaded `emil-design-eng` in this round.
 

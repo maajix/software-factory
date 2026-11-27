@@ -13,9 +13,10 @@ successful use shows a procedure worth capturing. Keep the lesson short, name th
 change next time, and include a replayable example. Use [factory eval](../eval/SKILL.md) for changes
 that require code or a new test.
 
-- **No argument:** run `factory signals` and `git -C "${CLAUDE_PLUGIN_ROOT}" log --oneline -10 -- roles skills`.
-  Report the pending signals and the last learned changes. Pending signals are handled automatically
-  before the next ticket of `/factory:run`.
+- **No argument:** run `factory signals`. If the loaded Factory has its own committed Git checkout,
+  use `git -C "${CLAUDE_PLUGIN_ROOT}" log --oneline -10 -- roles skills` for the last learned changes.
+  Report the pending signals and available history. Automatic learning requires that source checkout
+  for replay and adoption. A packaged install can still report the signals.
 - **With a lesson:** run `factory learn --note "$ARGUMENTS"`. It prints a SPAWN action: start that
   agent with the Agent tool exactly as printed. Advance with `factory next --learn-only` and follow
   its SPAWN, RUN and RECORD actions until IDLE or STOP, using the same protocol as

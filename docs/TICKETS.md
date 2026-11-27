@@ -42,6 +42,10 @@ run. List prerequisite ticket numbers under `Blocked by:`. Use `Priority: high` 
 when order matters among runnable tickets. The default is normal. Add a producer and a consumer to
 the proof when behavior crosses an interface. Keep optional context as links to existing files.
 
+Add `UI-Proof: screenshots` when acceptance requires live visual evidence. Include the screen or
+state and the expected narrow and wide observations in the proof. Approval covers the header and
+the proof. Delivery requires two distinct captured images and the tester's browser observations.
+
 Use `Status: draft` while shaping a plan. Use `needs-plan-review` once it is ready and open it with
 `factory plan-review <effort-or-issue>`. The CLI sets `Status: open` and records `Plan-Approval` after approval.
 The receipt covers the plan content and shared contract revision. Status and ordinary comments can

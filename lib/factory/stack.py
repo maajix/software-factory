@@ -24,7 +24,8 @@ def plan(root, ticket, tickets, latest, statuses):
         if base_ticket.status in statuses["done"]:
             continue
         delivery = latest.get(base_ticket.path, {})
-        if delivery.get("outcome") != "delivered" or rejected_base(delivery, tickets, latest, statuses):
+        if (delivery.get("outcome") != "delivered" or delivery.get("queue_mode") is False
+                or rejected_base(delivery, tickets, latest, statuses)):
             return None
         lineage.update(delivery.get("stacked_on", {}))
         lineage[base_ticket.path] = delivery["id"]

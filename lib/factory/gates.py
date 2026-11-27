@@ -146,25 +146,36 @@ SKIP_FILES = ("pnpm-lock.yaml", "package-lock.json", "uv.lock", "yarn.lock", ".s
 
 def tenant_data_hits(diff_text, allow=()):
     """Added lines that carry a public IPv4 or a real-looking e-mail address."""
-    hits, current = [], None
+    hits, current, in_hunk = [], None, False
     for line in diff_text.splitlines():
-        if line.startswith("+++ "):
+        if line.startswith("diff --git "):
+            current, in_hunk = None, False
+        elif line.startswith("@@ "):
+            in_hunk = True
+        elif not in_hunk and line.startswith("+++ "):
             current = line[6:] if line.startswith("+++ b/") else None
             continue
-        if not current or current.endswith(SKIP_FILES) or not line.startswith("+") or line.startswith("+++"):
+        if not current or current.endswith(SKIP_FILES) or not line.startswith("+"):
             continue
-        for ip in IPV4.findall(line):
+        added = line[1:]
+        for ip in IPV4.findall(added):
             try:
                 addr = ipaddress.ip_address(ip)
             except ValueError:
                 continue
             if ip not in allow and not any(addr in n for n in ALLOWED_NETS):
                 hits.append(f"{current}: public IP {ip}")
-        for m in EMAIL.finditer(line):
+        for m in EMAIL.finditer(added):
             domain = m.group(1).lower()
             if m.group(0) not in allow and not domain.endswith(SAFE_MAIL_DOMAINS) and domain not in SAFE_MAIL_DOMAINS:
                 hits.append(f"{current}: e-mail address at {domain}")
     return hits
+
+
+def gitlinks(repo, *revisions, check=True):
+    entries = iter(git(repo, "diff", "--raw", "-z", "--no-renames", "--ignore-submodules=none",
+                       *revisions, "--", check=check).split("\0"))
+    return {path: meta for meta, path in zip(entries, entries) if "160000" in meta.lstrip(":").split()[:2]}
 
 
 def check_conventions(root, profile, run, repos):
@@ -187,12 +198,9 @@ def check_conventions(root, profile, run, repos):
         for subject in git(repo, "log", "--format=%s", f"{base}..HEAD").splitlines():
             if commit_rx and not commit_rx.match(subject):
                 problems.append(f"{name}: commit subject '{subject}' does not match {conv['commit_regex']}")
-        raw = git(repo, "diff", "--raw", f"{base}..HEAD")
-        for line in raw.splitlines():
-            parts = line.split("\t")
-            meta, path = parts[0], parts[-1]
-            if "160000" in meta.lstrip(":").split()[:2]:
-                problems.append(f"{name}: changes the submodule pointer {path} (never commit submodule pointers)")
+        for path in gitlinks(repo, base, "HEAD"):
+            problems.append(f"{name}: changes the submodule pointer {path} (integration owns submodule pointers)")
+        for path in changed_files(root, run, name, "HEAD"):
             if any(fnmatch.fnmatch(path, pat) for pat in conv.get("forbidden_paths", [])):
                 problems.append(f"{name}: changes the protected file {path}")
         diff = git(repo, "diff", "-U0", f"{base}..HEAD")

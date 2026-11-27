@@ -15,16 +15,25 @@ A different model is helpful when one is available at similar cost. Sonnet is th
 ## Review rubric
 
 Read the feature contract, tickets and relevant existing code. Trace the feature from the normal
-entry point to an observable result. Check whether state can change before the write that
-records the work, and again before a queued or retried effect executes.
-For a migration or staged rollout, trace the same request during cutover and after rollback.
-Check which version owns writes, which consumers can read new data, and which external effects
-have already happened.
+entry point to an observable result. For a consequential step, name the invariant or promised
+outcome and try a realistic input or event order grounded in the contract, code or fixtures. Choose
+relevant cases, such as older and new data during cutover or rollback, an interruption between a
+write and its effect, a lost acknowledgment and retry, or a concurrent change before a write or
+queued effect. For a rollout, check write ownership and which versions can read each format.
+Trace the case to the final state or external effect.
+
+For consequential data handoffs, compare the specific producer and consumer tickets with the
+contract, any linked governing rules and proof, and the named sources or fixtures. Compare relevant
+source variants, especially when acceptance shows only one format. Use the shared case to check
+the expected value, its format and meaning, any conversion and its owner and timing, and the
+consumer result, including how missing or unknown values affect it where relevant.
 
 Report only a gap that affects behavior, risks incorrect state, or makes verification unreliable.
-For each finding, cite a contract, ticket or symbol and give a concrete example. Say whether the
-repo already resolves it, the owner must decide, or implementation must handle it. Flag any
-acceptance criterion that promises more than its proof demonstrates. If the plan is sufficient,
+For each finding, cite a contract, ticket or symbol. Give the smallest input or event sequence,
+the expected outcome, the wrong outcome the cited evidence allows, and the missing rule or proof.
+Apply existing governing decisions and proof. Ask about a missing product decision. Mark
+plausible risks with unproven premises as checks to run, and reserve blockers for grounded gaps.
+Flag acceptance that promises more than its proof demonstrates. If the plan is sufficient,
 return PASS. Leave named open decisions alone unless a ticket depends on treating one as settled.
 
 ## Resolve
@@ -32,9 +41,14 @@ return PASS. Leave named open decisions alone unless a ticket depends on treatin
 Check each finding against the repo. Report only findings that hold up. If the user has authorized
 revisions, apply confirmed changes through the feature reconciliation workflow. Bring unresolved
 product decisions back together, with consequences. Leave findings and decisions in the relevant
-ticket or contract so they survive the session.
+ticket or contract so they survive the session. Save reproducible counterexamples in the shared
+contract scenario or the relevant ticket proof.
 
 Submit the resulting finished issue plans through the approval step in [Factory feature](../feature/SKILL.md).
+For acceptance that depends on visual behavior, inspect `UI-Proof: screenshots` and the named
+screen, states and observations expected at narrow and wide widths. The header is part of the
+ticket revision approved in Plannotator.
+
 Plannotator captures the owner's decision on the current Markdown revisions.
 
 ## Verify the implementation
@@ -43,8 +57,8 @@ Plannotator captures the owner's decision on the current Markdown revisions.
    Review the current contract, ticket acceptance, checkout commits, and any missing deliveries.
    Use completed ticket checks as historical evidence. If a branch was squash-merged or the
    contract changed, establish the affected behavior on the current checkout. Record any unfinished
-   work or unavailable checkout as a limit of the review. If a submodule's parent pointer and
-   checkout differ, verify the parent-pinned version before attributing proof to the parent commit.
+   work or unavailable checkout as a limit of the review. Check integration against the affected
+   repos' target refs and their documented merge confirmations.
 2. Map the contract guarantees to existing proofs. Run the smallest current test or scenario that
    exercises the feature through its normal entry point and observes the outcome across ticket
    boundaries. For asynchronous work, inspect the final consumer or side effect. Add one failure
