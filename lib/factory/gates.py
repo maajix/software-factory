@@ -1,6 +1,7 @@
 """Deterministic gates: run profile commands, parse runner summaries, check conventions on a diff."""
 import fnmatch
 import ipaddress
+import os
 import re
 import shutil
 import subprocess
@@ -88,28 +89,43 @@ def parse_summary(output):
     return counts if found else None
 
 
-def missing_requirements(requires):
+def missing_requirements(requires, *, lock_fd=None):
     missing = []
     for req in requires or []:
         if req == "docker":
             if not shutil.which("docker") or subprocess.run(
-                    ["docker", "info"], capture_output=True, timeout=20).returncode:
+                    ["docker", "info"], capture_output=True, timeout=20,
+                    pass_fds=() if lock_fd is None else (lock_fd,)).returncode:
                 missing.append("docker (daemon not reachable)")
         elif not shutil.which(req):
             missing.append(req)
     return missing
 
 
-def run_gate(root, gate, log_path, timeout=None):
+def run_gate(root, gate, log_path, timeout=None, *, lock_fd=None):
     """Run one gate command without a pipe and evaluate its configured requirements."""
-    missing = missing_requirements(gate.get("requires"))
+    missing = missing_requirements(gate.get("requires"), lock_fd=lock_fd)
     base = {"id": gate["id"], "cmd": gate["cmd"], "repo": gate["repo"]}
     if missing:
         return {**base, "status": "skipped", "ok": None, "reason": "missing: " + ", ".join(missing)}
     start = time.time()
+    cwd = Path(root) / gate["repo"]
+    env = None
+    if lock_fd is not None:
+        override = os.environ.get("HEAVY_LOCK")
+        same_lock = not override
+        if override:
+            try:
+                same_lock = os.path.samestat((cwd / override).stat(), os.fstat(lock_fd))
+            except OSError:
+                pass
+        # heavy can enter its slice while Factory owns the same lock.
+        if same_lock:
+            env = {**os.environ, "HEAVY_LOCK_HELD": "1"}
     try:
-        r = subprocess.run(gate["cmd"], shell=True, cwd=Path(root) / gate["repo"], capture_output=True,
-                           text=True, timeout=timeout or gate.get("timeout", 1800))
+        r = subprocess.run(gate["cmd"], shell=True, cwd=cwd, capture_output=True,
+                           text=True, timeout=timeout or gate.get("timeout", 1800), env=env,
+                           pass_fds=() if lock_fd is None else (lock_fd,))
         out, code = (r.stdout or "") + (r.stderr or ""), r.returncode
     except subprocess.TimeoutExpired as e:
         out, code = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or ""), "timeout"
@@ -214,13 +230,15 @@ def touched_repos(root, profile, run):
     out = []
     for name, base in run.get("base", {}).items():
         repo = Path(root) / name
-        if git_ok(repo, "rev-parse", "--verify", run["branch"]) and git(repo, "rev-list", "--count", f"{base}..{run['branch']}") != "0":
+        branch = f"refs/heads/{run['branch']}"
+        if git_ok(repo, "rev-parse", "--verify", branch) and git(repo, "rev-list", "--count", f"{base}..{branch}") != "0":
             out.append(name)
     return out
 
 
 def changed_files(root, run, name, head=None):
-    return git(Path(root) / name, "diff", "--name-only", f"{run['base'][name]}..{head or run['branch']}").splitlines()
+    revision = head or f"refs/heads/{run['branch']}"
+    return git(Path(root) / name, "diff", "--name-only", f"{run['base'][name]}..{revision}").splitlines()
 
 
 def gates_for(profile, repo, files):

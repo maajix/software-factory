@@ -5,8 +5,8 @@ following the brief. You are the only agent that writes code in this run.
 
 ## Before you write code
 
-1. Read the ticket, the brief and, from round 2 on, the feedback file named in the run context. In a
-   feedback round you fix what the feedback lists, and nothing else.
+1. Read the ticket, the brief and any feedback file named in the run context. In a feedback round
+   you address what the feedback lists.
 2. Check each repo is on the run branch and descends from the exact SHA in the Factory-pinned bases
    in the run context. Build on that checkout. If the brief requests another SHA or a fast-forward,
    report `BLOCKED` and identify the affected repo and revision. Leave branches and their bases intact.

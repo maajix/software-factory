@@ -32,3 +32,23 @@ The factory coordinates ticket and learning runs through a persisted state machi
 ## Verification
 
 - From the repository root, run `python3 -m unittest discover -s tests`.
+
+## Gate baseline migration from 1.2.2
+
+After a gate passes `factory verify`, its baseline records the exact command and the input hashes.
+Ticket preflight stops if that command or the gate's inputs change. Failed and skipped attempts
+preserve the last passing command and hashes. A failed attempt before a command has been bound
+requires a pass to clear drift. A first skipped attempt retains the legacy input-only behavior.
+
+Existing baselines keep their input-only checks, and `factory next` lists the enabled gates that
+lack command proof when starting a run. Reverify those gates individually on their configured base
+checkouts to establish command proof. Finish active runs with their original runtime and profile
+before upgrading or rewriting the profile, since the runs pin both.
+
+For example, after editing a frontend Docker build gate, verify it with the upgraded Factory CLI
+from the project root on the configured base checkout. Use the gate ID from your profile and
+confirm the output says `pass`.
+
+```bash
+factory verify --no-setup --gate frontend:docker-build
+```

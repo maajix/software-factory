@@ -43,7 +43,7 @@ def _spawn_header(inp):
                 content = (entry.get("message") or {}).get("content")
                 if isinstance(content, list):
                     content = " ".join(b.get("text", "") for b in content if isinstance(b, dict))
-                m = HEADER.search(content or "")
+                m = HEADER.fullmatch(content.split("\n", 1)[0].strip()) if isinstance(content, str) else None
                 if not m or ".." in m.group(1) or ".." in m.group(2):
                     return None
                 return m.group(1), m.group(2), int(m.group(3))
@@ -52,8 +52,40 @@ def _spawn_header(inp):
     return None
 
 
+def _handback_report(path):
+    """Read the report from the terminal tool exchange, allowing trailing assistant closing text."""
+    calls = []
+    exchange = None
+    try:
+        with open(path) as transcript:
+            for line in transcript:
+                entry = json.loads(line)
+                kind = entry.get("type")
+                if kind not in ("assistant", "user"):
+                    continue
+                content = (entry.get("message") or {}).get("content")
+                blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+                if kind == "user":
+                    exchange = (calls, blocks)
+                    calls = []
+                elif tools := [b for b in blocks if b.get("type") == "tool_use"]:
+                    calls.extend(tools)
+                    exchange = None
+        match exchange:
+            case ([{"name": "SubagentHandback", "id": str(call_id), "input": {"message": str(report)}}],
+                  [{"type": "tool_result", "tool_use_id": result_id,
+                    "content": [{"type": "text", "text": str(receipt)}]} as result]):
+                if call_id and call_id == result_id and not result.get("is_error"):
+                    delivered = json.loads(receipt)
+                    if isinstance(delivered, dict) and delivered.get("success") is True:
+                        return report
+    except (OSError, ValueError, AttributeError):
+        return None
+    return None
+
+
 def subagent_stop(inp):
-    """Store a factory agent's final message as the result of the spawn its transcript names; send it back once if
+    """Store a factory agent's report as the result of the spawn its transcript names; send it back once if
     the VERDICT line is missing. Never writes run.json: the engine is its only writer."""
     role = _role(inp)
     if not role:
@@ -69,16 +101,18 @@ def subagent_stop(inp):
         return None
     with E.state_lock(root):
         run = read_json(factory_dir(root) / "runs" / rid / "run.json")
-        if not run or run.get("spawn_ids", {}).get(stem) != n or stem not in run.get("pending", {}).values():
+        if not run or run.get("spawn_ids", {}).get(stem) != n or run.get("pending", {}).get(inp["agent_type"]) != stem:
             _log(root, inp, f"stale spawn {stem}#{n} of run {rid}; nothing stored")
             return None
-        msg = inp.get("last_assistant_message") or ""
-        if not re.match(r"\s*VERDICT:\s*[A-Za-z-]+", msg) and not inp.get("stop_hook_active"):
+        transcript = inp["agent_transcript_path"]
+        report = _handback_report(transcript)
+        msg = report if report is not None else inp.get("last_assistant_message") or ""
+        if not E.verdict(msg) and not inp.get("stop_hook_active"):
             _log(root, inp, f"blocked {stem}#{n}: no VERDICT line")
             return {"decision": "block",
                     "reason": "Your final message must start with the line 'VERDICT: <value>' defined in your instructions, "
                               "followed by the sections they require. Send the complete result again as your final message."}
-        E.store_result(root, rid, stem, n, msg, "hook", transcript=inp.get("agent_transcript_path"))
+        E.store_result(root, rid, stem, n, msg, "hook", transcript=transcript)
     _log(root, inp, f"stored {stem}#{n}")
     return None
 

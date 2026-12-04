@@ -25,6 +25,7 @@ from . import profile as P
 from . import signals as S
 from . import stack as K
 from . import tracker as T
+from . import work_lock
 from .hooks import READ_ONLY
 from .util import (FACTORY_BIN, PLUGIN_ROOT, FactoryError, atomic_write_text, dirty_paths, factory_commit, factory_dir, factory_identity, git, git_ok,
                    now, path_has_prefix, read_json, write_json)
@@ -546,7 +547,7 @@ def check_gate_inputs(root, prof):
     stale = P.drift(root, prof)
     if stale:
         verify = factory_command("verify", "--no-setup", "--gate")
-        raise FactoryError(f"gate inputs changed since these gates were verified: {', '.join(stale)}. "
+        raise FactoryError(f"Gate baselines need verification (command or inputs): {', '.join(stale)}. "
                            f"Run `{verify} <id>` on the ticket's base checkout.")
 
 
@@ -593,11 +594,10 @@ def research_checkout(root, prof, stack_bases):
 
 
 def new_run(root, prof, ticket, stack):
-    cfg = tracker_cfg(prof)
     source = (Path(root) / ticket.path).read_bytes().decode("utf-8")
-    before_claim = _sha(source)
-    if before_claim != ticket.revision:
+    if _sha(source) != ticket.revision:
         raise FactoryError(f"The ticket changed while preparing its run: {ticket.path}.")
+    cfg = tracker_cfg(prof)
     history = [r for r in all_runs(root) if r.get("ticket") == ticket.path]
     prev = [r for r in history if r.get("outcome") == "delivered"]
     feedback = T.human_comments_since_factory(root, ticket.path)
@@ -610,14 +610,9 @@ def new_run(root, prof, ticket, stack):
     if reopen:
         check_gate_inputs(root, prof)
     research_bases = {} if reopen else research_checkout(root, prof, stack["stack_bases"])
-    rid = allocate_run_id(root, f"{ticket.number}-{ticket.effort[:24]}")
-    identity = factory_identity()
-    run = {"id": rid, "type": "ticket", "ticket": ticket.path, "ticket_ref": ticket.ref, "title": ticket.title,
-           "effort": ticket.effort, "contract": ticket.contract, "research_bases": research_bases, "brief_version": 2,
-           "stage": "research", "rounds": {"build": 0, "gate_fail": 0, "review": 0}, "pending": {},
-           "repos": [], "branch": None, "base": {}, "profile_sha": P.sha(root), "factory_identity": identity,
-           "factory_sha": identity["commit"] or "unknown", "ui_proof": ticket.ui_proof, "target_refs": target_refs(prof),
-           "started": now(), "ended": None, "outcome": None, "events": [], **stack}
+    run = ticket_run(root, prof, ticket, stack)
+    rid = run["id"]
+    run["research_bases"] = research_bases
     if reopen:
         last = prev[-1]
         run.update(stage="build", repos=last["repos"], branch=last["branch"], base=last["base"],
@@ -633,14 +628,29 @@ def new_run(root, prof, ticket, stack):
         brief = result_path(root, history[-1], "research")
         if brief:
             run["previous_brief"] = str(brief)
+    save_claim(root, prof, run, source)
+    return run
+
+
+def ticket_run(root, prof, ticket, stack):
+    rid = allocate_run_id(root, f"{ticket.number}-{ticket.effort[:24]}")
+    identity = factory_identity()
+    return {"id": rid, "type": "ticket", "ticket": ticket.path, "ticket_ref": ticket.ref, "title": ticket.title,
+            "effort": ticket.effort, "contract": ticket.contract, "plan_revision": T.plan_revision(ticket, ticket.contract),
+            "brief_version": 2, "stage": "research", "rounds": {"build": 0, "gate_fail": 0, "review": 0}, "pending": {},
+            "repos": [], "branch": None, "base": {}, "profile_sha": P.sha(root), "factory_identity": identity,
+            "factory_sha": identity["commit"] or "unknown", "ui_proof": ticket.ui_proof, "target_refs": target_refs(prof),
+            "started": now(), "ended": None, "outcome": None, "events": [], **stack}
+
+
+def save_claim(root, prof, run, source, *, checkout=None):
     # Store enough to recognize the claim even if the process dies just after writing the ticket.
-    run["before_claim"] = before_claim
-    run["ticket_sha"] = _sha(T.status_text(source, cfg["status"]["claimed"]))
-    run["claim_checkout"] = repo_checkout(root, prof)
+    run["before_claim"] = _sha(source)
+    run["ticket_sha"] = _sha(T.status_text(source, tracker_cfg(prof)["status"]["claimed"]))
+    run["claim_checkout"] = repo_checkout(root, prof) if checkout is None else checkout
     if "." not in run["repos"]:
         run["outside_repos"] = {".": _outside_repo_state(root, prof, ".")}
     save_run(root, run)
-    return run
 
 
 def pending_claims(root):
@@ -795,7 +805,7 @@ def spawn_builder(root, prof, run):
     run["pending"] = {}
     outside = {r["path"] for r in prof["repos"]} | {"."}
     run["outside_repos"] = {name: _outside_repo_state(root, prof, name) for name in sorted(outside - set(run["repos"]))}
-    run["round_heads"] = {name: git(Path(root) / name, "rev-parse", run["branch"]) for name in run["repos"]}
+    run["round_heads"] = {name: git(Path(root) / name, "rev-parse", "HEAD") for name in run["repos"]}
     run["build_evidence"] = evidence_hashes(root, [*archive_dirs(root), runs_dir(root) / run["id"]])
     prompt = runs_dir(root) / run["id"] / "prompts" / f"build-{run['rounds']['build']}.md"
     run["build_evidence"].pop(str(prompt.relative_to(root)), None)
@@ -833,11 +843,18 @@ def build_checkout_problem(root, prof, run, *, check_round=True):
     if changes := outside_changes(root, prof, run):
         return "Checkout changed outside the declared repos during the run: " + "; ".join(changes)
     targets = run.get("target_refs", target_refs(prof))
+    for name, head in run.get("recovery_targets", {}).items():
+        if git(Path(root) / name, "rev-parse", "--verify", "--end-of-options",
+               f"{targets[name]}^{{commit}}", check=False) != head:
+            return f"repo {name}: target {targets[name]} moved during recovery."
     for name in run["repos"]:
         repo = Path(root) / name
         branch = git(repo, "branch", "--show-current")
         if branch != run["branch"]:
             return f"repo {name}: branch {branch or '(detached)'}, expected {run['branch']}."
+        if not run["rounds"]["build"] and name in run.get("recovery_heads", {}):
+            if git(repo, "rev-parse", "HEAD") != run["recovery_heads"][name]:
+                return f"repo {name}: candidate head moved before the recovery builder started."
         base = run["base"][name]
         if base != run.get("research_bases", {}).get(name, base):
             return f"repo {name}: build base {base} differs from pinned research base {run['research_bases'][name]}."
@@ -870,14 +887,14 @@ def ui_paths_changed(root, prof, run):
 
 
 def declared_ui(root, run):
-    return (ticket_ui_proof(root, run) == "screenshots" or
+    return (run.get("recovery_ui") or ticket_ui_proof(root, run) == "screenshots" or
             line_field(result(root, run, "research"), "UI").lower() == "yes")
 
 
 def round_files(root, run):
     """Files the current build round committed, prefixed with their repo."""
     return [f"{name}/{f}" if name != "." else f for name, start in run.get("round_heads", {}).items()
-            for f in git(Path(root) / name, "diff", "--name-only", f"{start}..{run['branch']}").splitlines()]
+            for f in git(Path(root) / name, "diff", "--name-only", f"{start}..refs/heads/{run['branch']}").splitlines()]
 
 
 def ui_handoff(root, prof, run):
@@ -923,7 +940,9 @@ def ui_skill_problem(root, prof, run, stem):
     """Why this build round broke the UI rule (load UI_SKILL whenever the round changes UI files), or None."""
     pats = prof.get("review", {}).get("ui_paths", [])
     ui = [f for f in round_files(root, run) if any(G.fnmatch.fnmatch(f, p) for p in pats)]
-    if not ui and run.get("ui_skill_round") != run["rounds"]["build"]:
+    round_no = run["rounds"]["build"]
+    adopted_ui = run.get("recovery_ui") and round_no == 1
+    if not ui and run.get("ui_skill_round") != round_no and not adopted_ui:
         return None
     prompt = runs_dir(root) / run["id"] / "prompts" / f"{stem}.md"
     proof = run.get("ui_prompt_proof", {}).get(stem)
@@ -935,8 +954,8 @@ def ui_skill_problem(root, prof, run, stem):
         return f"Whether the builder loaded the `{UI_SKILL}` skill cannot be verified: its result has no transcript."
     if UI_SKILL in skills:
         return None
-    return (f"The builder changed UI files ({', '.join(ui[:5]) or 'in the round before'}) without loading the "
-            f"`{UI_SKILL}` skill.")
+    where = ", ".join(ui[:5]) or ("in the adopted candidate" if adopted_ui else "in the round before")
+    return f"The builder did not load the `{UI_SKILL}` skill for UI files ({where})."
 
 
 def spawn_reviewers(root, prof, run, checkout):
@@ -1598,6 +1617,170 @@ def work_queue(root, cfg, tickets, latest):
             yield ticket, plan
 
 
+def recovery_plan_matches(source, ticket, prior, claimed):
+    if "plan_revision" in prior:
+        return prior["plan_revision"] == T.plan_revision(ticket, ticket.contract)
+    # Older archives only pin the claimed file. Undo the Factory's terminal comment to check it.
+    marker = f"  Factory run `{prior['id']}`."
+    newline = "\r\n" if "\r\n" in source else "\n"
+    digest = prior.get("ticket_sha")
+    for entry in re.finditer(r"(?m)^- factory, [^\r\n]*\r?\n(?:  [^\r\n]*\r?\n)*", source):
+        if marker not in entry[0].splitlines():
+            continue
+        prefix = source[:entry.start()].rstrip("\r\n")
+        for plan in (prefix, prefix.removesuffix(newline * 2 + "## Comments")):
+            if T.plan_sha(plan) == ticket.plan_sha and any(
+                    _sha(T.status_text(plan + ending, claimed)) == digest for ending in ("", newline, newline * 2)):
+                return True
+    return False
+
+
+def recovery_checkout(root, prof, prior, stack):
+    repos, branch, bases = prior.get("repos"), prior.get("branch"), prior.get("base")
+    targets = target_refs(prof)
+    if not isinstance(repos, list) or not repos or not all(isinstance(n, str) and n in targets for n in repos):
+        raise FactoryError("The archived build has no valid set of candidate repos.")
+    if not isinstance(bases, dict) or set(repos) != bases.keys() or len(repos) != len(bases):
+        raise FactoryError("The archived build has no complete set of pinned bases.")
+    rx = prof["conventions"].get("branch_regex")
+    if (not isinstance(branch, str) or not branch or (rx and not re.match(rx, branch)) or
+            not git_ok(root, "check-ref-format", f"refs/heads/{branch}")):
+        raise FactoryError("The archived build has no valid candidate branch.")
+    if targets != prior.get("target_refs"):
+        raise FactoryError("The configured repo targets changed since the archived run.")
+    observed = dict(prior.get("reviewed_heads") or {})
+    if reports := prior.get("gate_sha"):
+        # A recorded checkout can establish ancestry, even when its gate was red.
+        number = max(reports, key=int)
+        report = run_dir(root, prior["id"]) / f"gate-{number}.json"
+        gate = _json_or_none(report) if _file_sha(report) == reports[number] else None
+        token = prior.get("gate_token", {}).get(number)
+        if not token or not isinstance(gate, dict) or gate.get("token") != token or gate.get("checkout_changed"):
+            raise FactoryError("The archived gate cannot establish the last candidate checkout.")
+        for name in repos:
+            worktree = gate.get("checkout", {}).get(name, {})
+            if worktree.get("branch") != branch or worktree.get("files") != {} or not worktree.get("head"):
+                raise FactoryError(f"repo {name}: the last archived gate has no clean candidate checkout.")
+            observed[name] = worktree["head"]
+    if problem := preflight(root, prof):
+        raise FactoryError(problem)
+    checkout = repo_checkout(root, prof)
+    if any(s["files"] for s in checkout.values()):
+        raise FactoryError("Every configured checkout must be clean before recovery.")
+    heads, target_heads, has_diff = {}, {}, False
+    for name, target in targets.items():
+        repo = Path(root) / name
+        if (repo.resolve() != repo or not repo.is_relative_to(root) or
+                git(repo, "rev-parse", "--show-toplevel") != str(repo)):
+            raise FactoryError(f"repo {name}: expected a configured local Git checkout.")
+        for operation in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"):
+            if (repo / git(repo, "rev-parse", "--git-path", operation)).exists():
+                raise FactoryError(f"repo {name}: a Git operation is in progress ({operation}).")
+        tip = target_heads[name] = git(repo, "rev-parse", "--verify", "--end-of-options", f"{target}^{{commit}}")
+        base = stack["stack_bases"].get(name, {}).get("head", tip)
+        if not git_ok(repo, "merge-base", "--is-ancestor", tip, base):
+            raise FactoryError(f"repo {name}: target {target} no longer underlies the stacked base {base}.")
+        head = checkout[name]["head"]
+        if name not in repos:
+            if head != base:
+                raise FactoryError(f"repo {name}: check out its current effective base {base} before recovery.")
+            continue
+        if bases[name] != base or prior.get("research_bases", {}).get(name, base) != base:
+            raise FactoryError(f"repo {name}: current effective base differs from the archived base {bases[name]}.")
+        if checkout[name]["branch"] != branch:
+            raise FactoryError(f"repo {name}: check out candidate branch {branch} before recovery.")
+        if problem := branch_problem(root, name, branch, base, target, observed.get(name)):
+            raise FactoryError(problem)
+        if G.gitlinks(repo, base, head) or G.gitlinks(repo, "--cached"):
+            raise FactoryError(f"repo {name}: candidate changes integration-owned gitlinks.")
+        files = G.changed_files(root, prior, name, head)
+        if name == "." and any(path_has_prefix(f, p) for f in files for p in (prof["tracker"]["root"], ".factory")):
+            raise FactoryError("The candidate changes the tracker or Factory files.")
+        has_diff |= bool(files)
+        heads[name] = head
+    if not has_diff:
+        raise FactoryError("The candidate has no changes beyond its pinned bases.")
+    check_gate_inputs(root, prof)
+    return heads, target_heads, checkout
+
+
+def recover(root, rid):
+    """Adopt a checked-out candidate through a new claim and the standard build lifecycle."""
+    with state_lock(root, wait=False) as acquired:
+        if not acquired or state(root).get("active") or pending_claims(root):
+            raise FactoryError("Factory is busy or has an unfinished run. Continue it with `factory next` first.")
+        profile_sha = P.sha(root) if P.path(root).is_file() else None
+        prof = P.load(root)
+        cfg = tracker_cfg(prof)
+        statuses = cfg["status"]
+        directory = run_dir(root, rid)
+        prior = _json_or_none(directory / "run.json")
+        if (not isinstance(prior, dict) or prior.get("id") != rid or prior.get("type") != "ticket" or
+                not prior.get("ended") or prior.get("outcome") != "needs-human" or prior.get("stage") != "needs-human" or
+                prior.get("pending") or "before_claim" in prior or directory == runs_dir(root) / rid):
+            raise FactoryError(f"{rid} is not a finished, archived needs-human ticket run.")
+        ticket = T.find(root, cfg, prior.get("ticket_ref", ""))
+        if ticket is None or ticket.path != prior.get("ticket") or ticket.effort != prior.get("effort"):
+            raise FactoryError("The archived ticket no longer matches the tracker.")
+        path = Path(root) / ticket.path
+        if (path.resolve() != path or directory.resolve() != directory or not directory.is_relative_to(root) or
+                directory != archive_path(root, prof, prior) or (directory / "run.json").is_symlink()):
+            raise FactoryError("The archived ticket or run has an invalid path.")
+        history = all_runs(root)
+        latest = {r["ticket"]: r for r in history if r.get("ticket")}
+        if latest[ticket.path]["id"] != rid or any(r.get("recovered_from") == rid for r in history):
+            raise FactoryError(f"{rid} has already been superseded or recovered.")
+        if ticket.status != statuses["needs_human"] or ticket.type not in cfg["build_types"]:
+            raise FactoryError(f"{ticket.ref} must still be a build ticket in {statuses['needs_human']} status.")
+        try:
+            source = path.read_bytes().decode("utf-8")
+            tickets = {t.path: t for t in T.load(root, cfg)}
+            if (ticket.contract != prior.get("contract") or ticket.contract != T.contract_revision(root, cfg, ticket.effort)
+                    or ticket.effort in T.contract_issues(root, cfg, tickets.values())):
+                raise FactoryError("The feature contract or its ticket revisions changed.")
+            if (ticket.ui_proof not in (None, "screenshots") or T.awaiting_plan(ticket, cfg) or
+                    not recovery_plan_matches(source, ticket, prior, statuses["claimed"])):
+                raise FactoryError("The archived ticket plan or its approval cannot be verified against the current ticket.")
+            stack = K.plan(root, ticket, tickets, latest, statuses)
+            if (stack is None or K.rejected_base(prior, tickets, latest, statuses) or
+                    any(prior.get(k, {}) != v for k, v in stack.items()) or
+                    any(delivery_problem(root, cfg, tickets[p], tickets, latest) for p in stack["stacked_on"])):
+                raise FactoryError("The archived ticket's dependency stack changed or is no longer valid.")
+            heads, target_heads, checkout = recovery_checkout(root, prof, prior, stack)
+            branch, repos, bases = prior["branch"], prior["repos"], prior["base"]
+            for name in repos:
+                owners = [r for r in history if r.get("branch") == branch and name in r.get("repos", [])]
+                if owners[-1]["id"] != rid:
+                    raise FactoryError(f"repo {name}: the archived run no longer owns branch {branch}.")
+            brief = result(root, prior, "research")
+            if (verdict(brief) != "READY" or line_field(brief, "BRANCH") != branch or
+                    [n.strip().strip("`") for n in line_field(brief, "REPOS").split(",") if n.strip()] != repos):
+                raise FactoryError("The archived run has no valid research brief for this candidate.")
+            if json.loads(T.header(brief, "BASES") or "null") != bases:
+                raise FactoryError("The archived research brief no longer matches the candidate bases.")
+            if (P.sha(root) != profile_sha or _file_sha(path) != ticket.revision or _sha(source) != ticket.revision):
+                raise FactoryError("The profile or ticket changed during recovery preflight.")
+        except (FactoryError, OSError, ValueError) as e:
+            command = factory_command("next", "--ticket", ticket.ref)
+            raise FactoryError(f"{e} For a fresh run, reconcile and reopen the ticket, then use `{command}`.") from e
+        run = ticket_run(root, prof, ticket, {**stack, "queue_mode": False})
+        run.update(stage="build", repos=repos, branch=branch, base=bases, research_bases=bases,
+                   recovered_from=rid, recovery_heads=heads, recovery_targets=target_heads,
+                   difficulty=prior.get("difficulty"), spawn_ids={"research": 0}, profile_sha=profile_sha)
+        store_result(root, run["id"], "research", 0, brief, "inherited", **{"from": rid})
+        run["recovery_ui"] = bool(prior.get("ui_skill_round") or declared_ui(root, run) or ui_paths_changed(root, prof, run))
+        write_feedback(root, run, f"This run adopted the candidate from `{rid}`. Check its existing diff against "
+                       "the approved ticket and brief, address any remaining issues, and report the full change. "
+                       "Fresh gates and review will follow.\n\nPrior stop:\n\n" + prior.get("finish_reason", ""))
+        event(run, "recovered", source=rid, heads=heads)
+        save_claim(root, prof, run, source, checkout=checkout)
+        try:
+            set_active(root, run["id"])
+        except OSError as e:
+            raise FactoryError(f"Recovery {run['id']} was prepared but could not be activated: {e}. Retry `factory next`.") from e
+        return {"run": run["id"], "recovered_from": rid, "ticket": ticket.ref, "heads": heads}
+
+
 def delivery_problem(root, cfg, ticket, tickets, latest):
     statuses = cfg["status"]
     run = latest.get(ticket.path, {})
@@ -1730,7 +1913,7 @@ def next_action(root, force_ticket=None, *, learn_only=False):
         note = []
         act = _next_action(root, force_ticket, note, learn_only)
         if note:
-            act["note"] = note[0]
+            act["note"] = " ".join(note)
         return act
 
 
@@ -1830,6 +2013,10 @@ def _next_action(root, force_ticket, note, learn_only):
             set_active(root, run["id"])
         except (FactoryError, OSError) as e:
             return {"action": "STOP", "reason": str(e)}
+        if unbound := P.unbound_commands(prof):
+            verify = factory_command("verify", "--no-setup", "--gate")
+            note.append(f"Gate baselines lack command proof: {', '.join(unbound)}. "
+                        f"After the run, use `{verify} <id>` on the base checkout to record it.")
     raise FactoryError("next_action looped 50 times; inspect .factory/state.json")
 
 
@@ -1839,6 +2026,9 @@ def record(root, rid, stem, spawn, text):
         run = load_run(root, rid)
         if stem not in run["pending"].values() or run.get("spawn_ids", {}).get(stem) != spawn:
             raise FactoryError(f"{stem} #{spawn} is not an awaited result of run {rid}; nothing recorded")
+        existing = result_path(root, run, stem)
+        if existing and (_json_or_none(existing.with_suffix(".prov.json")) or {}).get("via") == "hook":
+            return
         store_result(root, rid, stem, spawn, text, "record")
         event(run, "recorded-by-orchestrator", stem=stem, spawn=spawn)
         save_run(root, run)
@@ -1910,6 +2100,7 @@ def gate(root, rid, wait=540, poll=5):
             raise FactoryError(f"Run {rid} has no current gate report for build round {n}.")
         if not token:
             raise FactoryError(f"Run {rid} is not waiting for a gate in build round {n}.")
+        work_lock.reject_outer_lock(work_lock.lock_path())
         out.unlink(missing_ok=True)
         lock = out.with_suffix(".lock")
         log = out.parent / "gate-runner.log"
@@ -1930,7 +2121,7 @@ def gate(root, rid, wait=540, poll=5):
                     raise FactoryError(f"Cannot start gate service {unit} in {heavy.SLICE}: {error}") from error
         elif not portable_running:
             with log.open("a") as output:
-                proc = subprocess.Popen([sys.executable, str(FACTORY_BIN), "gate-run", rid, token],
+                proc = subprocess.Popen([sys.executable, str(FACTORY_BIN), "--root", str(root), "gate-run", rid, token],
                                         cwd=root, stdout=output, stderr=output, stdin=subprocess.DEVNULL, start_new_session=True)
             atomic_write_text(lock, str(proc.pid))
     deadline = time.monotonic() + wait
@@ -1971,6 +2162,11 @@ def _alive(pid):
 
 
 def gate_run(root, rid, token=None):
+    with work_lock.acquire() as lock_fd:
+        _gate_run(root, rid, token, lock_fd)
+
+
+def _gate_run(root, rid, token, lock_fd):
     prof = P.load(root)
     run = load_run(root, rid)
     if run.get("ended"):
@@ -1994,7 +2190,8 @@ def gate_run(root, rid, token=None):
             problems.append("no commits on the run branch in any repo")
         for name in touched:
             for g in G.gates_for(prof, name, G.changed_files(root, run, name, checkout[name]["head"])):
-                results.append(G.run_gate(root, g, runs_dir(root) / rid / f"gate-{n}" / f"{g['id'].replace(':', '_')}.log"))
+                results.append(G.run_gate(root, g, runs_dir(root) / rid / f"gate-{n}" / f"{g['id'].replace(':', '_')}.log",
+                                          lock_fd=lock_fd))
         problems += [p for p in G.check_conventions(root, prof, run, run["repos"]) if p not in problems]
     if not profile_matches or P.sha(root) != run["profile_sha"]:
         problems.append(".factory/profile.json changed during the run")

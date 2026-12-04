@@ -29,6 +29,7 @@ from factory import profile as P  # noqa: E402
 from factory import signals as S  # noqa: E402
 from factory import stack as K  # noqa: E402
 from factory import tracker as T  # noqa: E402
+from factory.cli import main as factory_cli  # noqa: E402
 from factory.util import FactoryError, read_json, write_json  # noqa: E402
 
 
@@ -93,6 +94,12 @@ class FlowBase(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        runtime = Path(self.tmp.name) / "runtime"
+        runtime.mkdir(mode=0o700)
+        runtime_env = unittest.mock.patch.dict(os.environ, XDG_RUNTIME_DIR=str(runtime),
+                                               XDG_CONFIG_HOME=self.tmp.name, HEAVY_LOCK="")
+        runtime_env.start()
+        self.addCleanup(runtime_env.stop)
         self.root = Path(self.tmp.name) / "proj"
         init_repo(self.root)
         (self.root / ".gitignore").write_text("svc/\n.factory/\n")
@@ -203,6 +210,188 @@ class FlowBase(unittest.TestCase):
     def ticket(self, n):
         return (self.root / f"docs/issues/eff/issues/0{n}-{'thing' if n == 1 else 'other'}.md").read_text()
 
+
+
+class RecoveryFlow(FlowBase):
+    def candidate(self, ui=False, red=False):
+        path = self.root / "docs/issues/eff/issues/01-thing.md"
+        if ui:
+            path.write_text(path.read_text().replace("Type: task", "Type: task\nUI-Proof: screenshots"))
+            self.set_profile(review={"ui_paths": ["svc/*.tsx"]})
+        if red:
+            self.set_profile(gates=[{"id": "svc:old", "repo": "svc", "cmd": "exit 1"}])
+        cfg = E.tracker_cfg(P.load(self.root))
+        ticket = T.find(self.root, cfg, "eff/01")
+        path.write_text(T.field_text(path.read_text(), "Plan-Approval", T.plan_revision(ticket, ticket.contract)))
+        research = self.cli_next("--ticket", "eff/01")
+        self.cli_record(research, BRIEF)
+        builder = self.cli_next()
+        self.commit("svc", "thing.txt", "thing\n")
+        if ui:
+            self.commit("svc", "thing.tsx", "view\n")
+            self.cli_record(builder, DONE)
+            self.cli_record(self.cli_next(), DONE)
+        elif red:
+            self.cli_record(builder, DONE)
+            for round_no in range(2):
+                self.assertEqual(self.cli_next()["action"], "RUN")
+                self.run_gate()
+                builder = self.cli_next()
+                if round_no == 0:
+                    self.cli_record(builder, DONE)
+            self.cli_record(builder, "VERDICT: BLOCKED\n\n## Blocked\nGate host unavailable.")
+        else:
+            self.cli_record(builder, "VERDICT: BLOCKED\n\n## Blocked\nWaiting on a fixture.")
+        self.assertEqual(self.cli_next()["action"], "IDLE")
+        archived = E.load_run(self.root, research["run"])
+        self.assertEqual(archived["outcome"], "needs-human")
+        return archived
+
+    def bundle(self, rid):
+        d = E.run_dir(self.root, rid)
+        return {p.relative_to(d): p.read_bytes() for p in d.rglob("*") if p.is_file()}
+
+    def test_missing_ui_skill_recovery_requires_current_skill_and_screenshots(self):
+        old = self.candidate(ui=True)
+        self.assertIn("reminder round", old["finish_reason"])
+        self.assertFalse(old["gate_sha"])
+        old.pop("plan_revision")  # Older archives predate explicit plan revision metadata.
+        write_json(E.run_dir(self.root, old["id"]) / "run.json", old)
+        archive = self.bundle(old["id"])
+        skill = Path(self.tmp.name) / "SKILL.md"
+        skill.write_text("---\nname: emil-design-eng\n---\nReview the existing UI.\n")
+        self.set_profile(review={"ui_paths": ["svc/*.tsx"], "ui_skill_file": str(skill),
+                                 "ui_preflight": {"repo": "svc", "cmd": "echo 'Proof: fixture ready'"}})
+        receipt = json.loads(self.cli("recover", old["id"]))
+        self.assertNotEqual(receipt["run"], old["id"])
+        self.assertEqual(receipt["recovered_from"], old["id"])
+        self.assertIn("unfinished run", self.cli("recover", old["id"], code=2))
+        builder = self.cli_next()
+        self.assertEqual(builder["agents"][0]["subagent_type"], "factory:builder")
+        self.assertIn("Review the existing UI.", self.prompt_of(builder))
+        self.assertIn("before-build", self.active()["ui_preflight"])
+        self.cli_record(builder, DONE)
+        reminder = self.cli_next()
+        self.assertEqual(reminder["agents"][0]["subagent_type"], "factory:builder")
+        digest = self.active()["ui_prompt_proof"]["build-2"]["digest"]
+        self.cli_record(reminder, DONE + f"\nUI-Skill-SHA256: {digest}")
+        self.assertEqual(self.cli_next()["action"], "RUN")
+        self.run_gate()
+        review = self.cli_next()
+        self.assertEqual([a["subagent_type"] for a in review["agents"]], ["factory:reviewer", "factory:ui-tester"])
+        self.assertEqual(self.active()["reviewed_heads"], receipt["heads"])
+        self.cli_record(review, PASS)
+        self.cli_record(review, PASS + "\n\n## Browser check\nBrowser: Chromium\nScreen: thing\n"
+                                     "Observation: rendered\nNarrow: view\nWide: view", index=1)
+        self.assertEqual(self.cli_next()["action"], "IDLE")
+        self.assertIn("no required screenshots", E.load_run(self.root, receipt["run"])["finish_reason"])
+        self.assertEqual(self.bundle(old["id"]), archive)
+        self.assertIn("superseded or recovered", self.cli("recover", old["id"], code=2))
+
+    def test_red_gate_recovery_uses_current_profile_and_delivers_with_new_evidence(self):
+        old = self.candidate(red=True)
+        archive = self.bundle(old["id"])
+        old_gate = json.loads(archive[Path("gate-2.json")])
+        self.assertFalse(old_gate["ok"])
+        self.set_profile(gates=[{"id": "svc:current", "repo": "svc", "cmd": "test -f thing.txt"}])
+        repo = self.root / "svc"
+        original = E.git(repo, "rev-parse", "HEAD")
+        sh(repo, "git", "switch", "-qc", "replacement", "main")
+        self.commit("svc", "thing.txt", "different branch history\n")
+        sh(repo, "git", "branch", "-f", old["branch"], "replacement")
+        sh(repo, "git", "switch", "-q", old["branch"])
+        self.assertIn("does not descend", self.cli("recover", old["id"], code=2))
+        sh(repo, "git", "switch", "-q", "replacement")
+        sh(repo, "git", "branch", "-f", old["branch"], original)
+        sh(repo, "git", "switch", "-q", old["branch"])
+        self.commit("svc", "thing.txt", "updated candidate\n", "FIX: update candidate")
+        receipt = json.loads(self.cli("recover", old["id"]))
+        self.assertNotEqual(receipt["heads"]["svc"], old_gate["checkout"]["svc"]["head"])
+        self.assertEqual(self.active()["profile_sha"], P.sha(self.root))
+        self.assertEqual(self.active()["factory_identity"], E.factory_identity())
+        self.assertFalse(list(E.run_dir(self.root, receipt["run"]).glob("gate-*.json")))
+        self.assertIn("no delivery", self.cli("confirm-merge", "eff/01", code=2))
+        builder = self.cli_next()
+        self.assertIn(old["id"], Path(self.active()["feedback"]).read_text())
+        self.cli_record(builder, DONE)
+        self.assertEqual(self.cli_next()["action"], "RUN")
+        self.run_gate()
+        review = self.cli_next()
+        self.cli_record(review, PASS)
+        self.assertEqual(self.cli_next()["action"], "IDLE")
+        delivered = E.load_run(self.root, receipt["run"])
+        self.assertEqual(delivered["outcome"], "delivered")
+        self.assertEqual(delivered["reviewed_heads"], receipt["heads"])
+        gate = read_json(E.run_dir(self.root, receipt["run"]) / "gate-1.json")
+        self.assertTrue(gate["ok"])
+        self.assertNotEqual(gate["token"], old_gate["token"])
+        self.assertEqual([g["id"] for g in gate["results"]], ["svc:current"])
+        self.assertEqual(self.bundle(old["id"]), archive)
+        self.assertIn("is not visible on main", self.cli("confirm-merge", "eff/01", code=2))
+        sh(self.root / "svc", "git", "switch", "-q", "main")
+        sh(self.root / "svc", "git", "merge", "--ff-only", delivered["branch"])
+        self.assertEqual(json.loads(self.cli("confirm-merge", "eff/01"))["run"], receipt["run"])
+
+    def test_recovery_rejects_busy_dirty_wrong_branch_moved_base_edited_plan_and_new_owner(self):
+        old = self.candidate()
+        rid, repo = old["id"], self.root / "svc"
+        archive = self.bundle(rid)
+        with E.state_lock(self.root):
+            self.assertIn("Factory is busy", self.cli("recover", rid, code=2))
+        (repo / "dirty.txt").write_text("local work\n")
+        self.assertIn("uncommitted changes", self.cli("recover", rid, code=2))
+        self.assertEqual((repo / "dirty.txt").read_text(), "local work\n")
+        (repo / "dirty.txt").unlink()
+        sh(repo, "git", "switch", "-q", "main")
+        self.assertIn("check out candidate branch", self.cli("recover", rid, code=2))
+        original_base = E.git(repo, "rev-parse", "HEAD")
+        self.commit("svc", "new-base.txt", "different base\n")
+        sh(repo, "git", "switch", "-q", old["branch"])
+        self.assertIn("effective base differs", self.cli("recover", rid, code=2))
+        sh(repo, "git", "update-ref", "refs/heads/main", original_base)
+        path = self.root / old["ticket"]
+        original = path.read_text()
+        path.write_text(original.replace("Add thing 1.", "Do something else."))
+        cfg = E.tracker_cfg(P.load(self.root))
+        ticket = T.find(self.root, cfg, "eff/01")
+        path.write_text(T.field_text(path.read_text(), "Plan-Approval", T.plan_revision(ticket, ticket.contract)))
+        self.assertIn("archived ticket plan", self.cli("recover", rid, code=2))
+        path.write_text(original)
+        E.save_run(self.root, {**old, "id": "20990101-new-owner", "ticket": "some-other-ticket"})
+        self.assertIn("no longer owns branch", self.cli("recover", rid, code=2))
+        self.assertIsNone(E.state(self.root)["active"])
+        self.assertEqual(self.bundle(rid), archive)
+
+    def test_recovery_refuses_rejected_stack_then_accepts_exact_reviewed_stack(self):
+        child_path = self.root / "docs/issues/eff/issues/02-other.md"
+        child_path.write_text(TICKET.format(n=2, blocked="01"))
+        self.to_review()
+        parent = self.active()
+        self.agent_returns("reviewer", PASS)
+        research = self.next()
+        self.cli_record(research, BRIEF.replace("minor-thing", "minor-other"))
+        builder = self.cli_next()
+        self.commit("svc", "other.txt", "other\n")
+        self.cli_record(builder, "VERDICT: BLOCKED\n\n## Blocked\nWaiting on a fixture.")
+        self.assertEqual(self.cli_next()["action"], "IDLE")
+        T.set_status(self.root, parent["ticket"], "open")
+        self.assertIn("dependency stack changed", self.cli("recover", research["run"], code=2))
+        T.set_status(self.root, parent["ticket"], "ready-for-review")
+        receipt = json.loads(self.cli("recover", research["run"]))
+        self.assertEqual(self.active()["stacked_on"], {parent["ticket"]: parent["id"]})
+        self.assertEqual(self.active()["base"], parent["reviewed_heads"])
+        self.assertEqual(self.cli_next()["run"], receipt["run"])
+
+    def test_interrupted_recovery_claim_continues_through_next(self):
+        old = self.candidate()
+        with unittest.mock.patch.object(E, "set_active", side_effect=OSError("test interruption")):
+            with self.assertRaisesRegex(FactoryError, "could not be activated"):
+                E.recover(self.root, old["id"])
+        pending, = E.pending_claims(self.root)
+        self.assertIn("unfinished run", self.cli("recover", old["id"], code=2))
+        self.assertIn("Status: needs-human", self.ticket(1))
+        self.assertEqual(self.cli_next()["run"], pending)
+        self.assertIn("Status: claimed", self.ticket(1))
 
 
 class FactoryFlow(FlowBase):
@@ -1646,6 +1835,65 @@ class FactoryFlow(FlowBase):
         self.assertEqual(invocations.read_text(), "run\n")
         self.assertEqual(self.next()["agents"][0]["subagent_type"], "factory:reviewer")
 
+    def test_detached_gate_waits_for_verify_setup_without_locking_workspace_state(self):
+        self.next()
+        self.agent_returns("researcher", BRIEF)
+        self.next()
+        self.commit("svc", "thing.txt", "thing\n")
+        self.agent_returns("builder", DONE)
+        self.next()
+        rid = self.active()["id"]
+        other = Path(self.tmp.name) / "other"
+        write_json(P.path(other), {"repos": [], "tracker": {}, "conventions": {}, "gates": [],
+                                  "setup": [{"id": "hold", "repo": ".", "timeout": 15,
+                                             "cmd": 'test "$HEAVY_LOCK_HELD" = 1 && touch ready && '
+                                                    'while [ ! -e release ]; do sleep 0.05; done'}]})
+
+        def wait_for(path, content=""):
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if path.exists() and content in path.read_text():
+                    return
+                time.sleep(0.05)
+            self.fail(f"{path} did not contain {content!r}")
+
+        verify_cmd = [sys.executable, str(E.FACTORY_BIN), "--root", str(other), "verify", "--setup-only"]
+        with ThreadPoolExecutor(max_workers=1) as pool, subprocess.Popen(
+                verify_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as verify:
+            try:
+                wait_for(other / "ready")
+                run_dir = E.runs_dir(self.root) / rid
+                gate = pool.submit(E.gate, self.root, rid, wait=15, poll=0.1)
+                wait_for(run_dir / "gate-runner.log", "Waiting for Factory work lock")
+                with E.state_lock(self.root, wait=False) as acquired:
+                    self.assertTrue(acquired)
+                    self.assertFalse((run_dir / "gate-1.json").exists())
+            finally:
+                (other / "release").touch()
+            out, err = verify.communicate(timeout=20)
+            self.assertEqual(verify.returncode, 0, err)
+            self.assertIn("pass    setup hold", out)
+            self.assertTrue(gate.result(timeout=20).startswith("PASS"))
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("flock"), "requires Linux flock")
+    def test_outer_flock_reports_migration_for_gate_and_verify(self):
+        self.next()
+        self.agent_returns("researcher", BRIEF)
+        self.next()
+        self.commit("svc", "thing.txt", "thing\n")
+        self.agent_returns("builder", DONE)
+        self.next()
+        rid = self.active()["id"]
+        for args in (("gate", rid), ("gate-run", rid, self.active()["gate_token"]["1"]),
+                     ("verify", "--setup-only")):
+            with self.subTest(command=args[0]):
+                result = subprocess.run(["flock", "--close", str(E.work_lock.lock_path()), sys.executable,
+                                         str(E.FACTORY_BIN), "--root", str(self.root), *args],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("Run Factory directly", result.stderr)
+        self.assertFalse((E.runs_dir(self.root) / rid / "gate-1.lock").exists())
+
     # ---- read-only agents (F4) ----
 
     def test_researcher_commit_in_the_parent_repo_is_detected(self):
@@ -1750,6 +1998,71 @@ class FactoryFlow(FlowBase):
     def test_ui_round_with_the_skill_goes_to_the_gate(self):
         self.ui_build(skills=["plugin:" + E.UI_SKILL])
         self.assertEqual(self.active()["stage"], "gate")
+
+    def handback_event(self, role, report, *, tool="SubagentHandback", result_id="handback-1", duplicate=False, **proof):
+        ev = self.stop_event(role, "Report sent.", skills=[E.UI_SKILL])
+        rows = [
+            {"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "s0", "content": "Skill loaded."}]}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "VERDICT: DONE\nThis is earlier text."}]}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "name": tool, "id": "handback-1", "input": {"message": report}}]}},
+            {"type": "user", "toolEndsTurn": True, "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": result_id, "content": [
+                    {"type": "text", "text": json.dumps({"success": True, "message": "Report delivered to your caller."})}],
+                 **proof}]}},
+        ]
+        if duplicate:
+            rows.insert(-1, rows[-2])
+        with Path(ev["agent_transcript_path"]).open("a") as out:
+            for row in rows:
+                out.write(json.dumps(row) + "\n")
+        return ev
+
+    def test_cli_completed_handback_retains_ui_proof_through_record_fallback(self):
+        self.set_profile(review={"ui_paths": ["svc/ui/*"]})
+        self.next()
+        self.agent_returns("researcher", BRIEF)
+        builder = self.cli_next()
+        self.commit("svc", "ui/page.txt", "page\n", "FEAT: add page")
+        ev = self.handback_event("builder", DONE)
+        run = self.active()
+        rid, stem = run["id"], "build-1"
+        spawn = run["spawn_ids"][stem]
+        self.assertEqual(E.wait_agents(self.root, rid, wait=0), f"RUNNING {stem}#{spawn}")
+        self.cli_record(builder, DONE)
+        self.assertEqual(self.cli("hook", "subagent-stop", input=json.dumps(ev)), "")
+        self.cli_record(builder, DONE)
+        result = E.result_path(self.root, run, stem)
+        self.assertEqual(result.read_text(), DONE)
+        self.assertEqual(read_json(result.with_suffix(".prov.json")), {
+            "via": "hook", "spawn": spawn, "sha256": E._file_sha(result), "transcript": ev["agent_transcript_path"],
+        })
+        self.assertEqual(self.cli_next()["action"], "RUN")
+        self.assertEqual(self.active()["stage"], "gate")
+
+    def test_cli_handback_requires_matching_successful_terminal_tool_result(self):
+        self.next()
+        self.agent_returns("researcher", BRIEF)
+        self.next()
+        run = self.active()
+        for case in ({"result_id": "unrelated-id"}, {"is_error": True}, {"content": "not a receipt"},
+                     {"tool": "OtherTool"}, {"duplicate": True}, {"later": True}):
+            with self.subTest(case=case):
+                options = dict(case)
+                later = options.pop("later", False)
+                ev = self.handback_event("builder", DONE, **options)
+                if later:
+                    with Path(ev["agent_transcript_path"]).open("a") as out:
+                        out.write(json.dumps({"type": "user", "message": {"role": "user", "content": "Try again."}}) + "\n")
+                out = self.cli("hook", "subagent-stop", input=json.dumps(ev))
+                self.assertEqual(json.loads(out)["decision"], "block")
+                self.assertIsNone(E.result(self.root, run, "build-1"))
+        ev = self.handback_event("builder", DONE)
+        ev["agent_type"] = "factory:reviewer"
+        self.assertEqual(self.cli("hook", "subagent-stop", input=json.dumps(ev)), "")
+        self.assertIsNone(E.result(self.root, run, "build-1"))
 
     def test_ui_round_without_the_skill_gets_one_reminder_round(self):
         act = self.ui_build(skills=["caveman"])
@@ -1985,6 +2298,78 @@ class FactoryFlow(FlowBase):
                                         capture_output=True, text=True).stdout.strip(), "feature/minor-thing")
 
     # ---- profile drift (F8) ----
+
+    def test_legacy_gate_command_migrates_with_targeted_verification(self):
+        legacy = {"status": "pass", "inputs": P.input_hashes(self.root, {"inputs": {"svc/a.txt": None}})}
+        self.set_profile(inputs=legacy["inputs"], gates=[
+            {"id": "svc:docker-build", "repo": "svc", "cmd": "true", "baseline": legacy},
+            {"id": "svc:other", "repo": "svc", "cmd": "touch ran-other", "baseline": legacy}],
+            setup=[{"id": "setup", "repo": "svc", "cmd": "touch ran-setup"}])
+        original = P.path(self.root).read_bytes()
+        act = self.cli_next("--ticket", "eff/01")
+        self.assertEqual(act["action"], "SPAWN")
+        self.assertIn("Gate baselines lack command proof: svc:docker-build, svc:other", act["note"])
+        self.assertEqual(P.path(self.root).read_bytes(), original)
+        self.assertEqual(self.active()["profile_sha"], P.sha(self.root))
+        self.cli_record(act, "VERDICT: BLOCKED\n\nNeeds a fixture.")
+        self.assertEqual(self.cli_next()["action"], "IDLE")
+
+        gates = P.load(self.root)["gates"]
+        gate = gates[0]
+        gate["cmd"] = "false"
+        self.set_profile(gates=gates)
+        verify = ["--root", str(self.root), "verify", "--no-setup", "--gate", gate["id"]]
+        with unittest.mock.patch("factory.cli.heavy.enter_verify"), unittest.mock.patch("sys.stdout"):
+            self.assertEqual(factory_cli(verify), 0)
+        gates = P.load(self.root)["gates"]
+        self.assertEqual(gates[0]["baseline"]["status"], "fail")
+        self.assertIsNone(gates[0]["baseline"]["cmd"])
+        self.assertEqual(P.drift(self.root, P.load(self.root)), [gate["id"]])
+
+        gates[0]["cmd"] = "printf '%s\\n' verified"
+        self.set_profile(gates=gates)
+        with unittest.mock.patch("factory.cli.heavy.enter_verify"), unittest.mock.patch("sys.stdout"):
+            self.assertEqual(factory_cli(verify), 0)
+        prof = P.load(self.root)
+        self.assertEqual(prof["gates"][0]["baseline"]["status"], "pass")
+        self.assertEqual(prof["gates"][0]["baseline"]["cmd"], gates[0]["cmd"])
+        self.assertEqual(prof["gates"][1]["baseline"], legacy)
+        self.assertEqual(P.unbound_commands(prof), ["svc:other"])
+        self.assertEqual(P.drift(self.root, prof), [])
+        self.assertFalse(any((self.root / "svc" / f"ran-{step}").exists() for step in ("setup", "other")))
+
+    def test_command_drift_with_empty_inputs_survives_failure_and_skip(self):
+        self.set_profile(inputs={}, gates=[{"id": "svc:test", "repo": "svc", "cmd": "true"}])
+        self.assertEqual(P.verify(self.root, setup=False)[0]["status"], "pass")
+        gates = P.load(self.root)["gates"]
+        self.assertEqual(gates[0]["baseline"]["cmd"], "true")
+
+        gates[0]["cmd"] = "true "
+        self.set_profile(gates=gates)
+        act = self.cli_next("--ticket", "eff/01")
+        self.assertEqual(act["action"], "STOP")
+        self.assertIn("Gate baselines need verification (command or inputs): svc:test", act["reason"])
+        self.assertIn("verify --no-setup --gate", act["reason"])
+
+        gates[0]["cmd"] = "false"
+        self.set_profile(gates=gates)
+        self.assertEqual(P.verify(self.root, setup=False)[0]["status"], "fail")
+        prof = P.load(self.root)
+        self.assertEqual(prof["gates"][0]["baseline"]["cmd"], "true")
+        self.assertEqual(P.drift(self.root, prof), ["svc:test"])
+
+        prof["gates"][0].update(cmd="true ", requires=["missing-test-fixture-command"])
+        self.set_profile(gates=prof["gates"])
+        self.assertEqual(P.verify(self.root, setup=False)[0]["status"], "skipped")
+        prof = P.load(self.root)
+        self.assertEqual(prof["gates"][0]["baseline"]["cmd"], "true")
+        self.assertEqual(P.drift(self.root, prof), ["svc:test"])
+
+        prof["gates"][0].pop("requires")
+        self.set_profile(gates=prof["gates"])
+        self.assertEqual(P.verify(self.root, setup=False)[0]["status"], "pass")
+        self.assertEqual(P.drift(self.root, P.load(self.root)), [])
+        self.assertEqual(self.cli_next("--ticket", "eff/01")["action"], "SPAWN")
 
     def test_changed_inputs_stop_until_their_gates_are_reverified(self):
         self.set_profile(inputs={"svc/a.txt": None}, gates=[

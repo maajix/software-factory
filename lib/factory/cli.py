@@ -38,6 +38,8 @@ def main(argv=None):
     rl.add_argument("stem")
     for command in ("pause", "resume"):
         sub.add_parser(command, help=f"{command} an active build while preserving its checkout and evidence").add_argument("run")
+    recovery = sub.add_parser("recover", help="human only: start a new run from an archived needs-human candidate")
+    recovery.add_argument("run", help="archived run ID")
     cm = sub.add_parser("confirm-merge", help="verify a delivery on the repo target refs and mark its ticket done")
     cm.add_argument("ticket")
     cm.add_argument("--confirmation", help="document the evidence for a merge that rewrote commit IDs")
@@ -124,6 +126,8 @@ def main(argv=None):
         elif a.cmd in ("pause", "resume"):
             E.set_pause(root, a.run, a.cmd == "pause")
             print(f"{a.cmd} recorded for {a.run}")
+        elif a.cmd == "recover":
+            print(json.dumps(E.recover(root, a.run), indent=2))
         elif a.cmd == "confirm-merge":
             print(json.dumps(E.confirm_merge(root, a.ticket, a.confirmation), indent=2))
         elif a.cmd == "gate-run":

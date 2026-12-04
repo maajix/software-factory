@@ -25,18 +25,21 @@ has confirmed the old agent ended and its result should be discarded, the operat
    A named ticket has its own stop after delivery. With no argument, the queue can stack on reviewed
    branches delivered by queue runs.
    It prints one JSON action.
-2. Execute it:
+2. Execute it. Before recording a fallback, wait for the Agent call to finish or for the
+   background completion notice. A `SubagentHandback` report can arrive earlier. The fallback keeps
+   any proven hook result already stored for the spawn.
    - **SPAWN**: start every agent in `agents` with the Agent tool, passing `subagent_type`, `model`
      (only when the entry has one), `description` and `prompt` exactly as printed. Several agents: all at once, in parallel. An agent
      may return at once and keep working in the background; do not wait for it yourself, the factory
      waits for every result (its next action is a RUN of `factory wait`).
    - **RUN**: run `cmd` with Bash and `timeout` = `timeout_ms`. If it prints `RUNNING`, run it again.
+     Run the Factory-generated Gate command directly. Factory handles the shared lock and heavy
+     slice internally, so omit legacy outer `flock` and `heavy` wrappers.
      If it prints `PAUSED`, report that the run is paused and stop.
      `factory wait` prints `RUNNING` followed by `<result>#<n>` for each result it still awaits. If the
-     agent whose description ends in `(<result> #<n>)` has already ended (its result or its completion
-     notice arrived), first pipe its complete final message into `factory record <run> <result> <n>` with
-     a quoted heredoc (`<<'FACTORY_EOF'`).
-   - **RECORD**: the factory did not capture an agent's result. Pipe that agent's complete final message,
+     agent whose description ends in `(<result> #<n>)` has already ended, pipe its complete report
+     into `factory record <run> <result> <n>` with a quoted heredoc (`<<'FACTORY_EOF'`).
+   - **RECORD**: the factory did not capture an agent's result. Pipe that agent's complete report,
      unchanged, into `cmd` with a quoted heredoc (`<<'FACTORY_EOF'`). If the agent returned nothing,
      skip this. Then continue.
    - **STOP**: tell the user the `reason` and stop. When it says the workspace changed while read-only

@@ -6,6 +6,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from . import work_lock
 from .util import FACTORY_BIN, FactoryError
 
 SLICE = "heavy.slice"
@@ -77,6 +78,7 @@ def inside_slice(group):
 
 
 def enter_verify(argv):
+    work_lock.reject_outer_lock(work_lock.lock_path())
     entering = os.environ.pop(VERIFY_SCOPE, None)
     group = slice_group(required=bool(entering))
     if group is None or inside_slice(group):

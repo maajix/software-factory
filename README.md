@@ -116,6 +116,21 @@ evidence. New run records include the loaded plugin manifest version, Git commit
 a hash of the runtime files. A packaged install can deliver tickets and collect learning signals.
 Learning runs require a committed Factory source checkout for replay and adoption.
 
+Run `factory recover <archived-run-id>` as the operator to recover the latest archived `needs-human`
+run of a ticket still in `needs-human`. First check out the candidate branch in every repo listed
+in the archive and the effective base in each remaining configured repo. Recovery requires clean
+checkouts and an idle Factory. The ticket plan and contract, branch ownership, target refs, candidate
+bases, and dependency stack must still match. If the archive records gate heads, the candidate must
+descend from them. Older archives need the original claimed ticket content and the Factory's closing
+comment to verify the plan revision.
+
+Recovery returns the new run ID and the adopted commit heads. Continue with `factory next` or
+`/factory:run` without a ticket argument. A fresh builder validates the existing candidate using the
+archived research brief and current UI skill requirements. The usual gates and fresh reviewers
+verify the resulting heads under the loaded runtime and profile. Archived evidence stays in place.
+After a delivery, merge and use `factory confirm-merge` as usual. If the candidate or plan is
+incompatible, reconcile and reopen the ticket for a fresh `factory next --ticket <ticket>` run.
+
 Set `simple_builder_haiku_first` to `true` in the profile to use Haiku for the first builder on
 a fresh `simple` ticket when the runner supports Claude model aliases. Later attempts use Sonnet.
 An explicit `models.builder` override takes precedence.
@@ -139,6 +154,31 @@ failure, call `factory gate` again to retry in the slice.
 Docker clients started in the slice share its budget. Builds and containers started by a
 separate Docker daemon need their own limits. The 10 GiB ceiling applies to the user slice.
 [Docker build and test container limits](docs/docker-memory.md)
+
+### Shared Gate and Verify lock
+
+Gate runners and Verify share `factory-gate.lock` in `$XDG_RUNTIME_DIR`. With that variable
+unset, Factory uses `/run/user/<uid>` when available on Linux or a private `/tmp/factory-<uid>`
+directory. Use the same runtime directory for the user across checkouts. Verify holds the lock
+from before setup through baseline publication. The detached gate runner takes its own lock
+and keeps it through report publication, including after the poll client returns `RUNNING`.
+Contending work waits up to two hours. A waiting gate writes the lock path to `gate-runner.log`.
+
+Run the new `factory gate` and `factory verify` directly. On Linux, Factory reports an error
+when it finds the same lock held by a caller, including through `flock --close` and `heavy`.
+For example, replace `flock "$XDG_RUNTIME_DIR/factory-gate.lock" heavy factory verify --no-setup`
+with `factory verify --no-setup`. Keep `flock` or `heavy` for independent commands that still need
+the lock. Factory supplies `HEAVY_LOCK_HELD=1` to its profile commands when `heavy` uses the
+same lock, so it can run inside a gate or setup step. Factory itself always acquires the kernel lock.
+
+A lock holder outside the visible process tree appears as ordinary contention. Keep Factory
+outside wrappers that hold the lock and wait for Factory through a separate service.
+
+Before switching launchers, let in-flight Factory 1.2.2 Gate and Verify work finish or stop
+its runner and work processes. A legacy Verify under an outer `flock` holds it while the wrapper
+is alive. A legacy detached Gate can outlast the wrapper after `RUNNING`, and legacy work
+launched directly never takes the shared lock. Check the actual processes or gate service before
+starting new work. Finish existing runs with their pinned runtime.
 
 ## Development
 
